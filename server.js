@@ -1,4 +1,5 @@
 require('dotenv').config();
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
@@ -7,14 +8,22 @@ const { Pool } = require('pg');
 const app = express();
 app.use(cors());
 app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false }
 });
 
-app.get('/', (req, res) => {
-  res.send('AI Auto-Reply SaaS Backend is Running!');
+const CONVERSATION_CREDIT_COST = Number(process.env.CONVERSATION_CREDIT_COST || 1);
+
+function getConversationKey(pageId, senderId) {
+  const day = new Date().toISOString().slice(0, 10); // 24h UTC window key
+  return `${pageId}:${senderId}:${day}`;
+}
+
+app.get('/api/health', (req, res) => {
+  res.json({ ok: true, service: 'autobizz' });
 });
 
 app.get('/webhooks/meta', (req, res) => {
@@ -36,12 +45,12 @@ app.post('/webhooks/meta', async (req, res) => {
     const body = req.body;
     if (body.object !== 'page') return;
 
-    for (const entry of body.entry) {
-      const pageId = entry.id;
+    for (const entry of body.entry || []) {
+      const pageId = String(entry.id);
       const webhookEvent = entry.messaging && entry.messaging[0];
       if (!webhookEvent || !webhookEvent.message || webhookEvent.message.is_echo) continue;
 
-      const senderId = webhookEvent.sender.id;
+      const senderId = String(webhookEvent.sender.id);
       const messageId = webhookEvent.message.mid;
       const messageText = webhookEvent.message.text || '';
       const attachments = webhookEvent.message.attachments || [];
@@ -49,31 +58,73 @@ app.post('/webhooks/meta', async (req, res) => {
       const existing = await pool.query('SELECT id FROM messages WHERE message_id = $1', [messageId]);
       if (existing.rows.length > 0) continue;
 
-      const pageRes = await pool.query('SELECT * FROM connected_pages WHERE page_id = $1 AND is_active = true', [pageId]);
+      const pageRes = await pool.query(
+        'SELECT * FROM connected_pages WHERE page_id = $1 AND is_active = true',
+        [pageId]
+      );
       if (pageRes.rows.length === 0) continue;
       const page = pageRes.rows[0];
 
-      const prodRes = await pool.query('SELECT name, price, description FROM products WHERE page_id = $1', [pageId]);
-      const productInfo = prodRes.rows.map(p => `- ${p.name}: ${p.price} Tk (${p.description})`).join('\n');
+      // Upsert conversation timestamp
+      await pool.query(
+        `INSERT INTO conversations (page_id, sender_id, last_message_at)
+         VALUES ($1, $2, now())
+         ON CONFLICT (page_id, sender_id)
+         DO UPDATE SET last_message_at = now()`,
+        [pageId, senderId]
+      );
 
-      const systemPrompt = `${page.system_prompt}\n\nAvailable Products:\n${productInfo || 'No products listed yet.'}`;
+      const convRes = await pool.query(
+        'SELECT human_paused_until FROM conversations WHERE page_id = $1 AND sender_id = $2',
+        [pageId, senderId]
+      );
+      const pausedUntil = convRes.rows[0]?.human_paused_until;
+      const isHumanPaused = pausedUntil && new Date(pausedUntil) > new Date();
 
-      let msgType = 'text';
+      const msgType =
+        attachments.length > 0
+          ? attachments[0].type === 'image'
+            ? 'image'
+            : attachments[0].type === 'audio'
+              ? 'audio'
+              : 'attachment'
+          : 'text';
+
+      // Check AI enabled & human takeover pause
+      if (page.ai_enabled === false || isHumanPaused) {
+        await pool.query(
+          `INSERT INTO messages (page_id, sender_id, message_id, message_type, incoming_text, ai_reply)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [pageId, senderId, messageId, msgType, messageText || `[${msgType}]`, null]
+        );
+        continue;
+      }
+
+      // Optional reply delay
+      const delaySec = Number(page.reply_delay_seconds || 0);
+      if (delaySec > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(delaySec, 15) * 1000));
+      }
+
+      const prodRes = await pool.query(
+        'SELECT name, price, description FROM products WHERE page_id = $1',
+        [pageId]
+      );
+      const productInfo = prodRes.rows
+        .map((p) => `- ${p.name}: ${p.price} Tk (${p.description})`)
+        .join('\n');
+
+      const systemPrompt = `${page.system_prompt || 'You are a helpful sales assistant.'}\n\nAvailable Products:\n${productInfo || 'No products listed yet.'}`;
+
       let aiReply = '';
-
-      if (attachments.length > 0) {
-        const att = attachments[0];
-        if (att.type === 'image') {
-          msgType = 'image';
-          aiReply = await callOpenRouterVision(
-            systemPrompt,
-            att.payload.url,
-            messageText || 'কাস্টমার এই প্রোডাক্টের ছবি পাঠিয়েছে। দাম ও তথ্য জানিয়ে রিপ্লাই দাও।'
-          );
-        } else if (att.type === 'audio') {
-          msgType = 'audio';
-          aiReply = 'ধন্যবাদ আপনার ভয়েস মেসেজের জন্য! অনুগ্রহ করে একটু লিখে জানালে দ্রুত তথ্য দিতে পারব।';
-        }
+      if (attachments.length > 0 && attachments[0].type === 'image') {
+        aiReply = await callOpenRouterVision(
+          systemPrompt,
+          attachments[0].payload.url,
+          messageText || 'কাস্টমার এই প্রোডাক্টের ছবি পাঠিয়েছে। দাম ও তথ্য জানিয়ে রিপ্লাই দাও।'
+        );
+      } else if (attachments.length > 0 && attachments[0].type === 'audio') {
+        aiReply = 'ধন্যবাদ আপনার ভয়েস মেসেজের জন্য! অনুগ্রহ করে একটু লিখে জানালে দ্রুত তথ্য দিতে পারব।';
       } else if (messageText) {
         aiReply = await callOpenRouterText(systemPrompt, messageText);
       }
@@ -81,13 +132,377 @@ app.post('/webhooks/meta', async (req, res) => {
       if (aiReply) {
         await sendFacebookMessage(page.page_access_token, senderId, aiReply);
         await pool.query(
-          'INSERT INTO messages (page_id, sender_id, message_id, message_type, incoming_text, ai_reply) VALUES ($1, $2, $3, $4, $5, $6)',
+          `INSERT INTO messages (page_id, sender_id, message_id, message_type, incoming_text, ai_reply)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
           [pageId, senderId, messageId, msgType, messageText || `[${msgType}]`, aiReply]
         );
+
+        // Charge once per 24h conversation window
+        await chargeConversationCreditIfNeeded(page, senderId);
       }
     }
   } catch (err) {
     console.error('Webhook Error:', err.message);
+  }
+});
+
+async function chargeConversationCreditIfNeeded(page, senderId) {
+  if (!page.owner_id || CONVERSATION_CREDIT_COST <= 0) return;
+  const convKey = getConversationKey(page.page_id, senderId);
+
+  const alreadyCharged = await pool.query(
+    `SELECT id FROM credit_transactions
+     WHERE page_id = $1 AND conversation_key = $2 AND tx_type = 'conversation_charge'
+     LIMIT 1`,
+    [page.page_id, convKey]
+  );
+  if (alreadyCharged.rows.length > 0) return;
+
+  await pool.query(
+    `INSERT INTO credit_transactions (user_id, page_id, conversation_key, tx_type, amount_cr, description)
+     VALUES ($1, $2, $3, 'conversation_charge', $4, $5)`,
+    [page.owner_id, page.page_id, convKey, -CONVERSATION_CREDIT_COST, `Conversation charge for ${senderId}`]
+  );
+  await pool.query(
+    'UPDATE users SET credits_balance = credits_balance - $1 WHERE id = $2',
+    [CONVERSATION_CREDIT_COST, page.owner_id]
+  );
+}
+
+// --- Dashboard APIs ---
+app.get('/api/pages', async (req, res) => {
+  try {
+    const r = await pool.query(
+      `SELECT p.*, u.name AS owner_name, u.credits_balance
+       FROM connected_pages p
+       LEFT JOIN users u ON u.id = p.owner_id
+       ORDER BY p.id DESC`
+    );
+    res.json(r.rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/pages/:pageId/settings', async (req, res) => {
+  const {
+    page_name,
+    system_prompt,
+    is_active,
+    ai_enabled,
+    auto_pause_on_human,
+    auto_pause_minutes,
+    reply_delay_seconds
+  } = req.body;
+  try {
+    const r = await pool.query(
+      `UPDATE connected_pages
+       SET page_name = COALESCE($2, page_name),
+           system_prompt = COALESCE($3, system_prompt),
+           is_active = COALESCE($4, is_active),
+           ai_enabled = COALESCE($5, ai_enabled),
+           auto_pause_on_human = COALESCE($6, auto_pause_on_human),
+           auto_pause_minutes = COALESCE($7, auto_pause_minutes),
+           reply_delay_seconds = COALESCE($8, reply_delay_seconds)
+       WHERE page_id = $1
+       RETURNING *`,
+      [
+        req.params.pageId,
+        page_name,
+        system_prompt,
+        is_active,
+        ai_enabled,
+        auto_pause_on_human,
+        auto_pause_minutes,
+        reply_delay_seconds
+      ]
+    );
+    res.json(r.rows[0] || null);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/dashboard/overview', async (req, res) => {
+  const pageId = req.query.page_id;
+  try {
+    const params = pageId ? [pageId] : [];
+    const wherePage = pageId ? 'WHERE page_id = $1' : '';
+
+    const msgStats = await pool.query(
+      `SELECT
+         COUNT(DISTINCT sender_id)::int AS total_conversations,
+         COUNT(*) FILTER (WHERE incoming_text IS NOT NULL)::int AS customer_messages,
+         COUNT(*) FILTER (WHERE ai_reply IS NOT NULL AND ai_reply <> '[HUMAN_REPLY]')::int AS ai_replies,
+         COUNT(*) FILTER (WHERE ai_reply = '[HUMAN_REPLY]')::int AS human_replies
+       FROM messages ${wherePage}`,
+      params
+    );
+
+    const orderStats = await pool.query(
+      `SELECT COUNT(*) FILTER (WHERE is_cancelled = false)::int AS orders_captured
+       FROM orders ${wherePage}`,
+      params
+    );
+
+    const creditStats = await pool.query(
+      `SELECT
+         COALESCE(SUM(ABS(amount_cr)) FILTER (WHERE tx_type = 'conversation_charge'), 0)::numeric(12,2) AS credits_used,
+         COALESCE(SUM(amount_cr) FILTER (WHERE tx_type = 'topup'), 0)::numeric(12,2) AS credits_topup
+       FROM credit_transactions ${wherePage}`,
+      params
+    );
+
+    const workload = await pool.query(
+      `SELECT
+         to_char(created_at, 'MM-DD') AS day,
+         COUNT(*)::int AS total_msgs,
+         COUNT(*) FILTER (WHERE ai_reply IS NOT NULL AND ai_reply <> '[HUMAN_REPLY]')::int AS ai_msgs
+       FROM messages ${wherePage}
+       GROUP BY 1 ORDER BY 1 DESC LIMIT 7`,
+      params
+    );
+
+    const txRecent = await pool.query(
+      `SELECT id, tx_type, amount_cr, description, created_at
+       FROM credit_transactions ${wherePage}
+       ORDER BY created_at DESC LIMIT 20`,
+      params
+    );
+
+    const m = msgStats.rows[0];
+    const totalReplies = m.ai_replies + m.human_replies;
+    const automationRate = totalReplies > 0 ? Number(((m.ai_replies / totalReplies) * 100).toFixed(1)) : 0;
+    const creditsUsed = Number(creditStats.rows[0].credits_used || 0);
+    const costPerConv = m.total_conversations > 0 ? Number((creditsUsed / m.total_conversations).toFixed(2)) : 0;
+
+    res.json({
+      total_conversations: m.total_conversations,
+      ai_replies: m.ai_replies,
+      customer_messages: m.customer_messages,
+      human_replies: m.human_replies,
+      orders_captured: orderStats.rows[0].orders_captured,
+      automation_rate: automationRate,
+      credits_used: creditsUsed,
+      credits_topup: Number(creditStats.rows[0].credits_topup || 0),
+      cost_per_conversation: costPerConv,
+      workload: workload.rows.reverse(),
+      credit_transactions: txRecent.rows
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/inbox', async (req, res) => {
+  const pageId = req.query.page_id;
+  try {
+    const threads = await pool.query(
+      `SELECT DISTINCT ON (m.sender_id)
+         m.sender_id, m.incoming_text, m.ai_reply, m.created_at,
+         c.human_paused_until
+       FROM messages m
+       LEFT JOIN conversations c ON c.page_id = m.page_id AND c.sender_id = m.sender_id
+       WHERE m.page_id = $1
+       ORDER BY m.sender_id, m.created_at DESC`,
+      [pageId]
+    );
+    res.json(threads.rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/inbox/toggle-ai', async (req, res) => {
+  const { page_id, sender_id, pause_minutes = 60, enable_ai = false } = req.body;
+  try {
+    const pausedUntil = enable_ai ? null : new Date(Date.now() + Number(pause_minutes) * 60000).toISOString();
+    const r = await pool.query(
+      `INSERT INTO conversations (page_id, sender_id, human_paused_until, last_message_at)
+       VALUES ($1, $2, $3, now())
+       ON CONFLICT (page_id, sender_id)
+       DO UPDATE SET human_paused_until = $3
+       RETURNING *`,
+      [page_id, sender_id, pausedUntil]
+    );
+    res.json(r.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/inbox/reply', async (req, res) => {
+  const { page_id, sender_id, text } = req.body;
+  try {
+    const pRes = await pool.query(
+      'SELECT page_access_token, auto_pause_on_human, auto_pause_minutes FROM connected_pages WHERE page_id = $1',
+      [page_id]
+    );
+    if (!pRes.rows.length) return res.status(404).json({ error: 'Page not found' });
+    const page = pRes.rows[0];
+
+    await sendFacebookMessage(page.page_access_token, sender_id, text);
+
+    if (page.auto_pause_on_human !== false) {
+      const mins = Number(page.auto_pause_minutes || 60);
+      const until = new Date(Date.now() + mins * 60000).toISOString();
+      await pool.query(
+        `INSERT INTO conversations (page_id, sender_id, human_paused_until, last_message_at)
+         VALUES ($1, $2, $3, now())
+         ON CONFLICT (page_id, sender_id)
+         DO UPDATE SET human_paused_until = $3`,
+        [page_id, sender_id, until]
+      );
+    }
+
+    await pool.query(
+      `INSERT INTO messages (page_id, sender_id, message_id, message_type, incoming_text, ai_reply)
+       VALUES ($1, $2, $3, 'human', $4, '[HUMAN_REPLY]')`,
+      [page_id, sender_id, `human_${Date.now()}`, text]
+    );
+
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Orders CRUD ---
+app.get('/api/orders', async (req, res) => {
+  const pageId = req.query.page_id;
+  try {
+    const r = pageId
+      ? await pool.query('SELECT * FROM orders WHERE page_id = $1 ORDER BY id DESC', [pageId])
+      : await pool.query('SELECT * FROM orders ORDER BY id DESC');
+    res.json(r.rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/orders', async (req, res) => {
+  const { page_id, sender_id, customer_name, phone, address, product_name, quantity, amount, note } = req.body;
+  try {
+    const r = await pool.query(
+      `INSERT INTO orders (page_id, sender_id, customer_name, phone, address, product_name, quantity, amount, note)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+      [page_id, sender_id || null, customer_name, phone, address, product_name, quantity || 1, amount || 0, note || '']
+    );
+    res.json(r.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/orders/:id/status', async (req, res) => {
+  try {
+    const r = await pool.query(
+      'UPDATE orders SET status = $2 WHERE id = $1 RETURNING *',
+      [req.params.id, req.body.status]
+    );
+    res.json(r.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/orders/:id/cancel', async (req, res) => {
+  try {
+    const r = await pool.query(
+      `UPDATE orders SET is_cancelled = true, status = 'Cancelled' WHERE id = $1 RETURNING *`,
+      [req.params.id]
+    );
+    res.json(r.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Products ---
+app.get('/api/products', async (req, res) => {
+  try {
+    const r = req.query.page_id
+      ? await pool.query('SELECT * FROM products WHERE page_id = $1 ORDER BY id DESC', [req.query.page_id])
+      : await pool.query('SELECT * FROM products ORDER BY id DESC');
+    res.json(r.rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/products', async (req, res) => {
+  const { page_id, name, price, description } = req.body;
+  try {
+    const result = await pool.query(
+      'INSERT INTO products (page_id, name, price, description) VALUES ($1, $2, $3, $4) RETURNING *',
+      [page_id, name, price, description]
+    );
+    res.json(result.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/products/:id', async (req, res) => {
+  try {
+    await pool.query('DELETE FROM products WHERE id = $1', [req.params.id]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Super Admin APIs ---
+app.get('/api/admin/users', async (req, res) => {
+  try {
+    const r = await pool.query('SELECT * FROM users ORDER BY created_at DESC');
+    res.json(r.rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/credits', async (req, res) => {
+  const { user_id, amount_cr, description } = req.body;
+  try {
+    const amt = Number(amount_cr);
+    await pool.query(
+      `INSERT INTO credit_transactions (user_id, tx_type, amount_cr, description)
+       VALUES ($1, 'topup', $2, $3)`,
+      [user_id, amt, description || 'Super Admin Top-up']
+    );
+    const u = await pool.query(
+      'UPDATE users SET credits_balance = credits_balance + $1 WHERE id = $2 RETURNING *',
+      [amt, user_id]
+    );
+    res.json(u.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/admin/users/:id/status', async (req, res) => {
+  try {
+    const r = await pool.query(
+      'UPDATE users SET is_active = $2 WHERE id = $1 RETURNING *',
+      [req.params.id, Boolean(req.body.is_active)]
+    );
+    res.json(r.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Existing messages endpoint
+app.get('/api/messages/:pageId', async (req, res) => {
+  try {
+    const result = await pool.query(
+      'SELECT * FROM messages WHERE page_id = $1 ORDER BY created_at DESC LIMIT 50',
+      [req.params.pageId]
+    );
+    res.json(result.rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -146,28 +561,6 @@ async function sendFacebookMessage(pageAccessToken, recipientId, text) {
     }
   );
 }
-
-app.get('/api/messages/:pageId', async (req, res) => {
-  try {
-    const result = await pool.query('SELECT * FROM messages WHERE page_id = $1 ORDER BY created_at DESC LIMIT 50', [req.params.pageId]);
-    res.json(result.rows);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/api/products', async (req, res) => {
-  const { page_id, name, price, description } = req.body;
-  try {
-    const result = await pool.query(
-      'INSERT INTO products (page_id, name, price, description) VALUES ($1, $2, $3, $4) RETURNING *',
-      [page_id, name, price, description]
-    );
-    res.json(result.rows[0]);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
