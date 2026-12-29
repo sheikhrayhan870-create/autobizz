@@ -1,5 +1,6 @@
 require('dotenv').config();
 const path = require('path');
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
@@ -16,6 +17,7 @@ const pool = new Pool({
 });
 
 const CONVERSATION_CREDIT_COST = Number(process.env.CONVERSATION_CREDIT_COST || 1);
+const pendingOAuthSessions = new Map();
 
 function getConversationKey(pageId, senderId) {
   const day = new Date().toISOString().slice(0, 10); // 24h UTC window key
@@ -502,6 +504,110 @@ app.get('/api/messages/:pageId', async (req, res) => {
     );
     res.json(result.rows);
   } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Facebook OAuth Onboarding ---
+app.get('/auth/facebook', (req, res) => {
+  const ownerId = req.query.owner_id || '';
+  const state = crypto.randomBytes(16).toString('hex');
+  pendingOAuthSessions.set(state, { ownerId, createdAt: Date.now() });
+
+  const scopes = [
+    'pages_show_list',
+    'pages_messaging',
+    'pages_manage_metadata',
+    'pages_read_engagement'
+  ].join(',');
+
+  const authUrl =
+    `https://www.facebook.com/v20.0/dialog/oauth` +
+    `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
+    `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
+    `&state=${encodeURIComponent(state)}` +
+    `&scope=${encodeURIComponent(scopes)}`;
+
+  res.redirect(authUrl);
+});
+
+app.get('/auth/facebook/callback', async (req, res) => {
+  const { code, state, error } = req.query;
+  if (error) return res.redirect(`/?fb_error=${encodeURIComponent(error)}`);
+
+  const session = pendingOAuthSessions.get(state);
+  if (!session) return res.redirect('/?fb_error=invalid_state');
+  pendingOAuthSessions.delete(state);
+
+  try {
+    const tokenRes = await axios.get('https://graph.facebook.com/v20.0/oauth/access_token', {
+      params: {
+        client_id: process.env.META_APP_ID,
+        client_secret: process.env.META_APP_SECRET,
+        redirect_uri: process.env.META_REDIRECT_URI,
+        code
+      }
+    });
+
+    const userAccessToken = tokenRes.data.access_token;
+    const pagesRes = await axios.get('https://graph.facebook.com/v20.0/me/accounts', {
+      params: { access_token: userAccessToken, fields: 'id,name,access_token' }
+    });
+
+    const selectKey = crypto.randomBytes(16).toString('hex');
+    pendingOAuthSessions.set(selectKey, {
+      ownerId: session.ownerId,
+      pages: pagesRes.data.data || [],
+      createdAt: Date.now()
+    });
+
+    res.redirect(`/?connect_session=${encodeURIComponent(selectKey)}`);
+  } catch (err) {
+    console.error('FB OAuth Error:', err.response?.data || err.message);
+    res.redirect('/?fb_error=oauth_failed');
+  }
+});
+
+app.get('/api/facebook/selectable-pages', (req, res) => {
+  const data = pendingOAuthSessions.get(req.query.session);
+  if (!data) return res.status(404).json({ error: 'Session expired' });
+  res.json(data.pages.map((p) => ({ id: p.id, name: p.name })));
+});
+
+app.post('/api/facebook/connect-pages', async (req, res) => {
+  const { session, page_ids } = req.body;
+  const data = pendingOAuthSessions.get(session);
+  if (!data) return res.status(400).json({ error: 'Session expired' });
+
+  const selected = (data.pages || []).filter((p) => (page_ids || []).includes(p.id));
+  const saved = [];
+
+  try {
+    for (const p of selected) {
+      await axios.post(
+        `https://graph.facebook.com/v20.0/${p.id}/subscribed_apps`,
+        null,
+        { params: { subscribed_fields: 'messages,messaging_postbacks', access_token: p.access_token } }
+      );
+
+      const r = await pool.query(
+        `INSERT INTO connected_pages (page_id, page_name, page_access_token, owner_id, is_active, ai_enabled)
+         VALUES ($1, $2, $3, $4, true, true)
+         ON CONFLICT (page_id)
+         DO UPDATE SET page_name = EXCLUDED.page_name,
+                       page_access_token = EXCLUDED.page_access_token,
+                       owner_id = COALESCE(EXCLUDED.owner_id, connected_pages.owner_id),
+                       is_active = true
+         RETURNING page_id, page_name, is_active`,
+        [String(p.id), p.name, p.access_token, data.ownerId || null]
+      );
+      saved.push(r.rows[0]);
+    }
+
+    pendingOAuthSessions.delete(session);
+    res.json({ ok: true, connected: saved });
+  } catch (err) {
+    console.error('FB Connect Error:', err.response?.data || err.message);
     res.status(500).json({ error: err.message });
   }
 });
