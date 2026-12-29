@@ -24,6 +24,98 @@ function getConversationKey(pageId, senderId) {
   return `${pageId}:${senderId}:${day}`;
 }
 
+function extractOrderData(aiReply) {
+  if (!aiReply || typeof aiReply !== 'string') {
+    return { cleanReply: '', orderData: null };
+  }
+
+  const match = aiReply.match(/\[ORDER_JSON\]([\s\S]*?)\[\/ORDER_JSON\]/i);
+  if (!match) {
+    return { cleanReply: aiReply.trim(), orderData: null };
+  }
+
+  const cleanReply = aiReply.replace(match[0], '').trim();
+  const rawJson = match[1]
+    .trim()
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    const parsed = JSON.parse(rawJson);
+    return { cleanReply, orderData: parsed };
+  } catch (err) {
+    console.error('Order JSON parse error:', err.message);
+    return { cleanReply, orderData: null };
+  }
+}
+
+function normalizeOrderForDb(orderData) {
+  const items = Array.isArray(orderData.items) ? orderData.items : [];
+  const productName =
+    items.length > 0
+      ? items.map((i) => `${i.name || 'Item'} x${Number(i.qty || 1)}`).join(', ')
+      : orderData.product_name || 'Order Item';
+
+  const quantity =
+    items.length > 0
+      ? items.reduce((sum, i) => sum + Math.max(1, Number(i.qty || 1)), 0)
+      : Math.max(1, Number(orderData.quantity || 1));
+
+  const computedSubtotal =
+    items.length > 0
+      ? items.reduce((sum, i) => sum + Math.max(1, Number(i.qty || 1)) * Number(i.unit_price || 0), 0)
+      : Number(orderData.subtotal || 0);
+
+  const deliveryZone = orderData.delivery_zone === 'inside_dhaka' ? 'inside_dhaka' : 'outside_dhaka';
+  const deliveryCharge =
+    orderData.delivery_charge !== undefined
+      ? Number(orderData.delivery_charge)
+      : deliveryZone === 'inside_dhaka'
+        ? 60
+        : 120;
+
+  const total =
+    orderData.total !== undefined && Number(orderData.total) > 0
+      ? Number(orderData.total)
+      : computedSubtotal + deliveryCharge;
+
+  return {
+    customer_name: String(orderData.customer_name || '').trim(),
+    phone: String(orderData.phone || '').trim(),
+    address: String(orderData.address || '').trim(),
+    product_name: productName,
+    quantity,
+    subtotal: computedSubtotal,
+    delivery_zone: deliveryZone,
+    delivery_charge: deliveryCharge,
+    total,
+    items
+  };
+}
+
+function buildOrderSummaryMessage(order, orderId) {
+  const itemLines =
+    order.items.length > 0
+      ? order.items
+          .map((i) => `• ${i.name || 'Item'} x${Number(i.qty || 1)} — ৳${Number(i.unit_price || 0) * Number(i.qty || 1)}`)
+          .join('\n')
+      : `• ${order.product_name} — ৳${order.subtotal}`;
+
+  return (
+    `আপনার অর্ডারটি গ্রহণ করা হয়েছে! 🎉\n\n` +
+    `📦 অর্ডার আইডি: #${orderId}\n` +
+    `👤 নাম: ${order.customer_name}\n` +
+    `📞 ফোন: ${order.phone}\n` +
+    `📍 ঠিকানা: ${order.address}\n\n` +
+    `🛍️ প্রোডাক্ট:\n${itemLines}\n` +
+    `🚚 ডেলিভারি চার্জ: ৳${order.delivery_charge}\n` +
+    `💰 সর্বমোট (COD): ৳${order.total}\n\n` +
+    `শীঘ্রই আমাদের টিম আপনার সাথে যোগাযোগ করবে। ধন্যবাদ!`
+  );
+}
+
 app.get('/api/health', (req, res) => {
   res.json({ ok: true, service: 'autobizz' });
 });
@@ -118,25 +210,55 @@ app.post('/webhooks/meta', async (req, res) => {
 
       const systemPrompt = `${page.system_prompt || 'You are a helpful sales assistant.'}\n\nAvailable Products:\n${productInfo || 'No products listed yet.'}`;
 
-      let aiReply = '';
+      let rawAiReply = '';
       if (attachments.length > 0 && attachments[0].type === 'image') {
-        aiReply = await callOpenRouterVision(
+        rawAiReply = await callOpenRouterVision(
           systemPrompt,
           attachments[0].payload.url,
           messageText || 'কাস্টমার এই প্রোডাক্টের ছবি পাঠিয়েছে। দাম ও তথ্য জানিয়ে রিপ্লাই দাও।'
         );
       } else if (attachments.length > 0 && attachments[0].type === 'audio') {
-        aiReply = 'ধন্যবাদ আপনার ভয়েস মেসেজের জন্য! অনুগ্রহ করে একটু লিখে জানালে দ্রুত তথ্য দিতে পারব।';
+        rawAiReply = 'ধন্যবাদ আপনার ভয়েস মেসেজের জন্য! অনুগ্রহ করে একটু লিখে জানালে দ্রুত তথ্য দিতে পারব।';
       } else if (messageText) {
-        aiReply = await callOpenRouterText(systemPrompt, messageText);
+        rawAiReply = await callOpenRouterText(systemPrompt, messageText);
       }
 
-      if (aiReply) {
-        await sendFacebookMessage(page.page_access_token, senderId, aiReply);
+      if (rawAiReply) {
+        const { cleanReply, orderData } = extractOrderData(rawAiReply);
+        let finalReply = cleanReply || 'ধন্যবাদ! আপনার তথ্য পেয়েছি।';
+        let savedOrderId = null;
+
+        if (orderData && orderData.customer_name && orderData.phone && orderData.address) {
+          const norm = normalizeOrderForDb(orderData);
+          const noteText = `Delivery: ${norm.delivery_zone} (৳${norm.delivery_charge}) | Subtotal: ৳${norm.subtotal}`;
+
+          const orderInsert = await pool.query(
+            `INSERT INTO orders (page_id, sender_id, customer_name, phone, address, product_name, quantity, amount, note)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+             RETURNING id`,
+            [
+              pageId,
+              senderId,
+              norm.customer_name,
+              norm.phone,
+              norm.address,
+              norm.product_name,
+              norm.quantity,
+              norm.total,
+              noteText
+            ]
+          );
+
+          savedOrderId = orderInsert.rows[0]?.id;
+          const summaryMsg = buildOrderSummaryMessage(norm, savedOrderId);
+          finalReply = cleanReply ? `${cleanReply}\n\n${summaryMsg}` : summaryMsg;
+        }
+
+        await sendFacebookMessage(page.page_access_token, senderId, finalReply);
         await pool.query(
           `INSERT INTO messages (page_id, sender_id, message_id, message_type, incoming_text, ai_reply)
            VALUES ($1, $2, $3, $4, $5, $6)`,
-          [pageId, senderId, messageId, msgType, messageText || `[${msgType}]`, aiReply]
+          [pageId, senderId, messageId, msgType, messageText || `[${msgType}]`, finalReply]
         );
 
         // Charge once per 24h conversation window
@@ -522,7 +644,7 @@ app.get('/auth/facebook', (req, res) => {
   ].join(',');
 
   const authUrl =
-    `https://www.facebook.com/v20.0/dialog/oauth` +
+    `[https://www.facebook.com/v20.0/dialog/oauth](https://www.facebook.com/v20.0/dialog/oauth)` +
     `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
     `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
     `&state=${encodeURIComponent(state)}` +
@@ -540,7 +662,7 @@ app.get('/auth/facebook/callback', async (req, res) => {
   pendingOAuthSessions.delete(state);
 
   try {
-    const tokenRes = await axios.get('https://graph.facebook.com/v20.0/oauth/access_token', {
+    const tokenRes = await axios.get('[https://graph.facebook.com/v20.0/oauth/access_token](https://graph.facebook.com/v20.0/oauth/access_token)', {
       params: {
         client_id: process.env.META_APP_ID,
         client_secret: process.env.META_APP_SECRET,
@@ -550,7 +672,7 @@ app.get('/auth/facebook/callback', async (req, res) => {
     });
 
     const userAccessToken = tokenRes.data.access_token;
-    const pagesRes = await axios.get('https://graph.facebook.com/v20.0/me/accounts', {
+    const pagesRes = await axios.get('[https://graph.facebook.com/v20.0/me/accounts](https://graph.facebook.com/v20.0/me/accounts)', {
       params: { access_token: userAccessToken, fields: 'id,name,access_token' }
     });
 
@@ -585,7 +707,7 @@ app.post('/api/facebook/connect-pages', async (req, res) => {
   try {
     for (const p of selected) {
       await axios.post(
-        `https://graph.facebook.com/v20.0/${p.id}/subscribed_apps`,
+        `[https://graph.facebook.com/v20.0/$](https://graph.facebook.com/v20.0/$){p.id}/subscribed_apps`,
         null,
         { params: { subscribed_fields: 'messages,messaging_postbacks', access_token: p.access_token } }
       );
@@ -614,7 +736,7 @@ app.post('/api/facebook/connect-pages', async (req, res) => {
 
 async function callOpenRouterText(systemPrompt, userText) {
   const response = await axios.post(
-    'https://openrouter.ai/api/v1/chat/completions',
+    '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
     {
       model: process.env.OPENROUTER_TEXT_MODEL,
       messages: [
@@ -634,7 +756,7 @@ async function callOpenRouterText(systemPrompt, userText) {
 
 async function callOpenRouterVision(systemPrompt, imageUrl, promptText) {
   const response = await axios.post(
-    'https://openrouter.ai/api/v1/chat/completions',
+    '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
     {
       model: process.env.OPENROUTER_VISION_MODEL,
       messages: [
@@ -660,7 +782,7 @@ async function callOpenRouterVision(systemPrompt, imageUrl, promptText) {
 
 async function sendFacebookMessage(pageAccessToken, recipientId, text) {
   await axios.post(
-    `https://graph.facebook.com/v20.0/me/messages?access_token=${pageAccessToken}`,
+    `[https://graph.facebook.com/v20.0/me/messages?access_token=$](https://graph.facebook.com/v20.0/me/messages?access_token=$){pageAccessToken}`,
     {
       recipient: { id: recipientId },
       message: { text }
