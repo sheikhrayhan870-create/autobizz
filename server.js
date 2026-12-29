@@ -104,7 +104,7 @@ function buildOrderSummaryMessage(order, orderId) {
       : `• ${order.product_name} — ৳${order.subtotal}`;
 
   return (
-    `আপনার অর্ডারটি গ্রহণ করা হয়েছে! 🎉\n\n` +
+    `আপনার অর্ডারটি গ্রহণ করা হয়েছে! 🎉\n\n` +
     `📦 অর্ডার আইডি: #${orderId}\n` +
     `👤 নাম: ${order.customer_name}\n` +
     `📞 ফোন: ${order.phone}\n` +
@@ -211,21 +211,34 @@ app.post('/webhooks/meta', async (req, res) => {
       const systemPrompt = `${page.system_prompt || 'You are a helpful sales assistant.'}\n\nAvailable Products:\n${productInfo || 'No products listed yet.'}`;
 
       let rawAiReply = '';
-      if (attachments.length > 0 && attachments[0].type === 'image') {
-        rawAiReply = await callOpenRouterVision(
-          systemPrompt,
-          attachments[0].payload.url,
-          messageText || 'কাস্টমার এই প্রোডাক্টের ছবি পাঠিয়েছে। দাম ও তথ্য জানিয়ে রিপ্লাই দাও।'
-        );
+      const imageUrl = attachments[0]?.payload?.url;
+
+      if (attachments.length > 0 && attachments[0].type === 'image' && imageUrl) {
+        try {
+          rawAiReply = await callOpenRouterVision(
+            systemPrompt,
+            imageUrl,
+            messageText || 'কাস্টমার এই প্রোডাক্টের ছবি পাঠিয়েছে। দাম ও তথ্য জানিয়ে রিপ্লাই দাও।'
+          );
+        } catch (visionErr) {
+          console.error('Vision Error, falling back to text:', visionErr.response?.data || visionErr.message);
+          rawAiReply = await callOpenRouterText(
+            systemPrompt,
+            messageText || 'কাস্টমার একটি ছবি পাঠিয়েছে, কিন্তু ছবিটি লোড করা যায়নি। ভদ্রভাবে আবার ছবি বা প্রোডাক্টের নাম জানতে চাও।'
+          );
+        }
       } else if (attachments.length > 0 && attachments[0].type === 'audio') {
         rawAiReply = 'ধন্যবাদ আপনার ভয়েস মেসেজের জন্য! অনুগ্রহ করে একটু লিখে জানালে দ্রুত তথ্য দিতে পারব।';
-      } else if (messageText) {
-        rawAiReply = await callOpenRouterText(systemPrompt, messageText);
+      } else if (messageText || attachments.length > 0) {
+        rawAiReply = await callOpenRouterText(
+          systemPrompt,
+          messageText || 'কাস্টমার একটি অ্যাটাচমেন্ট পাঠিয়েছে।'
+        );
       }
 
       if (rawAiReply) {
         const { cleanReply, orderData } = extractOrderData(rawAiReply);
-        let finalReply = cleanReply || 'ধন্যবাদ! আপনার তথ্য পেয়েছি।';
+        let finalReply = cleanReply || 'ধন্যবাদ! আপনার তথ্য পেয়েছি।';
         let savedOrderId = null;
 
         if (orderData && orderData.customer_name && orderData.phone && orderData.address) {
@@ -266,7 +279,7 @@ app.post('/webhooks/meta', async (req, res) => {
       }
     }
   } catch (err) {
-    console.error('Webhook Error:', err.message);
+    console.error('Webhook Error:', err.response?.data || err.stack || err.message);
   }
 });
 
