@@ -24,16 +24,26 @@ function initTabs() {
   });
 }
 
-async function loadPages() {
+async function loadPages(preferredPageId = '') {
   pages = await api('/api/pages');
   const sel = $('#pageSelect');
-  sel.innerHTML = pages.map((p) => `<option value="${p.page_id}">${p.page_name || p.page_id}</option>`).join('');
-  activePageId = pages[0]?.page_id || '';
-  sel.addEventListener('change', () => {
+  sel.innerHTML = pages
+    .map((p) => `<option value="${p.page_id}">${p.page_name || p.page_id}</option>`)
+    .join('');
+
+  if (preferredPageId && pages.some((p) => String(p.page_id) === String(preferredPageId))) {
+    activePageId = String(preferredPageId);
+  } else if (!activePageId || !pages.some((p) => String(p.page_id) === String(activePageId))) {
+    activePageId = pages[0]?.page_id ? String(pages[0].page_id) : '';
+  }
+
+  sel.value = activePageId;
+  sel.onchange = () => {
     activePageId = sel.value;
+    activeSenderId = '';
     refreshAll();
-  });
-  refreshAll();
+  };
+  await refreshAll();
 }
 
 async function refreshAll() {
@@ -180,7 +190,7 @@ $('#orderForm').addEventListener('submit', async (e) => {
 });
 
 async function loadAiAndProducts() {
-  const page = pages.find((p) => p.page_id === activePageId);
+  const page = pages.find((p) => String(p.page_id) === String(activePageId));
   if (page) {
     $('#systemPromptInput').value = page.system_prompt || '';
     $('#aiEnabledCheck').checked = page.ai_enabled !== false;
@@ -188,13 +198,15 @@ async function loadAiAndProducts() {
     $('#pauseMinutesInput').value = page.auto_pause_minutes || 60;
     $('#delaySecInput').value = page.reply_delay_seconds || 2;
   }
-  const prods = await api(`/api/products?page_id=${encodeURIComponent(activePageId)}`);
+  const q = activePageId ? `?page_id=${encodeURIComponent(activePageId)}` : '';
+  const prods = await api(`/api/products${q}`);
   $('#productList').innerHTML = prods
     .map((p) => `<li><span><b>${p.name}</b> — ${p.price} Tk</span><button class="btn danger" onclick="delProd(${p.id})">Delete</button></li>`)
     .join('');
 }
 
 $('#saveSettingsBtn').addEventListener('click', async () => {
+  if (!activePageId) return;
   await api(`/api/pages/${encodeURIComponent(activePageId)}/settings`, {
     method: 'PUT',
     body: JSON.stringify({
@@ -205,7 +217,7 @@ $('#saveSettingsBtn').addEventListener('click', async () => {
       reply_delay_seconds: Number($('#delaySecInput').value || 2)
     })
   });
-  await loadPages();
+  await loadPages(activePageId);
 });
 
 $('#productForm').addEventListener('submit', async (e) => {
@@ -254,5 +266,59 @@ window.toggleUser = async (id, is_active) => {
   loadSuperAdmin();
 };
 
+async function initFacebookOnboarding() {
+  const params = new URLSearchParams(window.location.search);
+  const err = params.get('fb_error');
+  const session = params.get('connect_session');
+
+  if (err) {
+    alert(`Facebook connect failed: ${err}`);
+    history.replaceState({}, '', '/');
+  }
+
+  if (!session) return;
+
+  const list = await api(`/api/facebook/selectable-pages?session=${encodeURIComponent(session)}`);
+  if (list.error) {
+    alert(list.error);
+    history.replaceState({}, '', '/');
+    return;
+  }
+
+  const modal = $('#fbConnectModal');
+  const box = $('#fbPagesList');
+  box.innerHTML = (list || [])
+    .map((p) => `<label style="display:flex;align-items:center;gap:8px"><input type="checkbox" value="${p.id}" checked /> <span>${p.name} (${p.id})</span></label>`)
+    .join('') || '<p>No pages found.</p>';
+
+  modal.classList.remove('hidden');
+
+  $('#closeFbModal').onclick = () => {
+    modal.classList.add('hidden');
+    history.replaceState({}, '', '/');
+  };
+
+  $('#confirmFbConnect').onclick = async () => {
+    const page_ids = [...box.querySelectorAll('input:checked')].map((i) => i.value);
+    if (!page_ids.length) {
+      alert('Select at least one page.');
+      return;
+    }
+    const res = await api('/api/facebook/connect-pages', {
+      method: 'POST',
+      body: JSON.stringify({ session, page_ids })
+    });
+    if (res.ok) {
+      modal.classList.add('hidden');
+      history.replaceState({}, '', '/');
+      alert('Successfully connected Facebook!');
+      const firstConnected = res.connected?.[0]?.page_id || '';
+      await loadPages(firstConnected);
+    } else {
+      alert(res.error || 'Failed to connect page');
+    }
+  };
+}
+
 initTabs();
-loadPages();
+loadPages().then(initFacebookOnboarding);
