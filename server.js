@@ -13,13 +13,49 @@ app.use(express.json());
 // Serve static assets (styles.css, app.js, etc.) without auto-serving index.html on '/'
 app.use(express.static(path.join(__dirname, 'public'), { index: false }));
 
+function parseCookies(req) {
+  const raw = req.headers.cookie || '';
+  return raw.split(';').reduce((acc, part) => {
+    const idx = part.indexOf('=');
+    if (idx === -1) return acc;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k && v) acc[k] = decodeURIComponent(v);
+    return acc;
+  }, {});
+}
+
+function hashPassword(password) {
+  return crypto
+    .createHash('sha256')
+    .update(password + (process.env.AUTH_SECRET || 'autobizz_secret'))
+    .digest('hex');
+}
+
+function generateOtp() {
+  return String(Math.floor(100000 + Math.random() * 900000));
+}
+
 // Landing page (Canvas bilingual UI)
 app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
-// SaaS Dashboard
+// Auth pages
+app.get('/register', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'register.html'));
+});
+
+app.get('/login', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'login.html'));
+});
+
+// SaaS Dashboard (protected by cookie)
 app.get('/dashboard', (req, res) => {
+  const cookies = parseCookies(req);
+  if (!cookies.autobizz_user) {
+    return res.redirect('/login');
+  }
   res.sendFile(path.join(__dirname, 'public', 'dashboard.html'));
 });
 
@@ -132,6 +168,179 @@ app.get('/api/health', (req, res) => {
   res.json({ ok: true, service: 'autobizz' });
 });
 
+// --- Auth & OTP APIs ---
+app.post('/api/auth/register', async (req, res) => {
+  const { email, phone, password } = req.body || {};
+  if (!email || !phone || !password) {
+    return res.status(400).json({ error: 'ইমেইল, মোবাইল নম্বর ও পাসওয়ার্ড আবশ্যক।' });
+  }
+  const cleanEmail = String(email).trim().toLowerCase();
+  const cleanPhone = String(phone).trim();
+  if (!/^01[3-9][0-9]{8}$/.test(cleanPhone)) {
+    return res.status(400).json({ error: 'সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর দিন (01XXXXXXXXX)।' });
+  }
+  if (String(password).length < 8) {
+    return res.status(400).json({ error: 'পাসওয়ার্ড কমপক্ষে ৮ অক্ষরের হতে হবে।' });
+  }
+
+  try {
+    const exists = await pool.query(
+      'SELECT id FROM users WHERE email = $1 OR phone = $2 LIMIT 1',
+      [cleanEmail, cleanPhone]
+    );
+    if (exists.rows.length > 0) {
+      return res.status(409).json({ error: 'এই ইমেইল বা মোবাইল নম্বর দিয়ে আগেই অ্যাকাউন্ট খোলা আছে।' });
+    }
+
+    const r = await pool.query(
+      `INSERT INTO users (name, email, phone, password_hash, role, credits_balance, is_active, is_phone_verified)
+       VALUES ($1, $2, $3, $4, 'merchant', 50, true, false)
+       RETURNING id, email, phone, is_phone_verified`,
+      [cleanEmail.split('@')[0], cleanEmail, cleanPhone, hashPassword(String(password))]
+    );
+
+    res.setHeader(
+      'Set-Cookie',
+      `autobizz_user=${encodeURIComponent(r.rows[0].id)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`
+    );
+    res.json({ ok: true, user: r.rows[0] });
+  } catch (err) {
+    console.error('Register error:', err.message);
+    res.status(500).json({ error: 'ডাটাবেস এরর: ' + err.message });
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const { identifier, password } = req.body || {};
+  if (!identifier || !password) {
+    return res.status(400).json({ error: 'ইমেইল/মোবাইল এবং পাসওয়ার্ড দিন।' });
+  }
+
+  const cleanId = String(identifier).trim();
+  try {
+    const r = await pool.query(
+      `SELECT id, email, phone, password_hash, is_active, is_phone_verified
+       FROM users
+       WHERE email = $1 OR phone = $2
+       LIMIT 1`,
+      [cleanId.toLowerCase(), cleanId]
+    );
+    const user = r.rows[0];
+    if (!user || user.password_hash !== hashPassword(String(password))) {
+      return res.status(401).json({ error: 'ইমেইল/মোবাইল অথবা পাসওয়ার্ড ভুল।' });
+    }
+    if (user.is_active === false) {
+      return res.status(403).json({ error: 'আপনার অ্যাকাউন্টটি সাময়িকভাবে বন্ধ আছে।' });
+    }
+
+    res.setHeader(
+      'Set-Cookie',
+      `autobizz_user=${encodeURIComponent(user.id)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`
+    );
+    res.json({
+      ok: true,
+      user: { id: user.id, email: user.email, phone: user.phone, is_phone_verified: user.is_phone_verified }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  res.setHeader('Set-Cookie', 'autobizz_user=; Path=/; Max-Age=0');
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', async (req, res) => {
+  const cookies = parseCookies(req);
+  if (!cookies.autobizz_user) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  try {
+    const r = await pool.query(
+      'SELECT id, email, phone, is_phone_verified FROM users WHERE id = $1 LIMIT 1',
+      [cookies.autobizz_user]
+    );
+    if (!r.rows.length) return res.status(401).json({ error: 'Unauthorized' });
+    res.json({ user: r.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/send-otp', async (req, res) => {
+  const cookies = parseCookies(req);
+  if (!cookies.autobizz_user) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  const phone = String(req.body?.phone || '').trim();
+  const channel = req.body?.channel === 'sms' ? 'sms' : 'whatsapp';
+  if (!/^01[3-9][0-9]{8}$/.test(phone)) {
+    return res.status(400).json({ error: 'সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (01XXXXXXXXX)।' });
+  }
+
+  try {
+    const code = generateOtp();
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+
+    await pool.query(
+      `UPDATE users
+       SET phone = $1, otp_code = $2, otp_expires_at = $3
+       WHERE id = $4`,
+      [phone, code, expiresAt, cookies.autobizz_user]
+    );
+
+    console.log(`[OTP ${channel.toUpperCase()}] user=${cookies.autobizz_user} phone=${phone} code=${code}`);
+
+    const payload = { ok: true, message: 'OTP পাঠানো হয়েছে।' };
+    if (process.env.EXPOSE_DEV_OTP === 'true') {
+      payload.dev_otp = code;
+    }
+    res.json(payload);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/verify-otp', async (req, res) => {
+  const cookies = parseCookies(req);
+  if (!cookies.autobizz_user) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  const code = String(req.body?.code || '').trim();
+  if (!/^[0-9]{6}$/.test(code)) {
+    return res.status(400).json({ error: '৬ ডিজিটের সঠিক কোড দিন।' });
+  }
+
+  try {
+    const r = await pool.query(
+      'SELECT otp_code, otp_expires_at FROM users WHERE id = $1 LIMIT 1',
+      [cookies.autobizz_user]
+    );
+    const user = r.rows[0];
+    if (!user || !user.otp_code || user.otp_code !== code) {
+      return res.status(400).json({ error: 'OTP কোডটি সঠিক নয়।' });
+    }
+    if (new Date(user.otp_expires_at) < new Date()) {
+      return res.status(400).json({ error: 'OTP-এর মেয়াদ শেষ হয়েছে। আবার কোড পাঠান।' });
+    }
+
+    await pool.query(
+      `UPDATE users
+       SET is_phone_verified = true, otp_code = NULL, otp_expires_at = NULL
+       WHERE id = $1`,
+      [cookies.autobizz_user]
+    );
+
+    res.json({ ok: true, verified: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Meta Webhooks ---
 app.get('/webhooks/meta', (req, res) => {
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
