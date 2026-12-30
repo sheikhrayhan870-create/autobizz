@@ -9,7 +9,19 @@ const { Pool } = require('pg');
 const app = express();
 app.use(cors());
 app.use(express.json());
-app.use(express.static(path.join(__dirname, 'public')));
+
+// Serve static assets (styles.css, app.js, etc.) without auto-serving index.html on '/'
+app.use(express.static(path.join(__dirname, 'public'), { index: false }));
+
+// Landing page (Canvas bilingual UI)
+app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+// SaaS Dashboard
+app.get('/dashboard', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'dashboard.html'));
+});
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
@@ -159,7 +171,6 @@ app.post('/webhooks/meta', async (req, res) => {
       if (pageRes.rows.length === 0) continue;
       const page = pageRes.rows[0];
 
-      // Upsert conversation timestamp
       await pool.query(
         `INSERT INTO conversations (page_id, sender_id, last_message_at)
          VALUES ($1, $2, now())
@@ -184,7 +195,6 @@ app.post('/webhooks/meta', async (req, res) => {
               : 'attachment'
           : 'text';
 
-      // Check AI enabled & human takeover pause
       if (page.ai_enabled === false || isHumanPaused) {
         await pool.query(
           `INSERT INTO messages (page_id, sender_id, message_id, message_type, incoming_text, ai_reply)
@@ -194,7 +204,6 @@ app.post('/webhooks/meta', async (req, res) => {
         continue;
       }
 
-      // Optional reply delay
       const delaySec = Number(page.reply_delay_seconds || 0);
       if (delaySec > 0) {
         await new Promise((r) => setTimeout(r, Math.min(delaySec, 15) * 1000));
@@ -274,7 +283,6 @@ app.post('/webhooks/meta', async (req, res) => {
           [pageId, senderId, messageId, msgType, messageText || `[${msgType}]`, finalReply]
         );
 
-        // Charge once per 24h conversation window
         await chargeConversationCreditIfNeeded(page, senderId);
       }
     }
@@ -630,7 +638,6 @@ app.patch('/api/admin/users/:id/status', async (req, res) => {
   }
 });
 
-// Existing messages endpoint
 app.get('/api/messages/:pageId', async (req, res) => {
   try {
     const result = await pool.query(
@@ -668,10 +675,10 @@ app.get('/auth/facebook', (req, res) => {
 
 app.get('/auth/facebook/callback', async (req, res) => {
   const { code, state, error } = req.query;
-  if (error) return res.redirect(`/?fb_error=${encodeURIComponent(error)}`);
+  if (error) return res.redirect(`/dashboard?fb_error=${encodeURIComponent(error)}`);
 
   const session = pendingOAuthSessions.get(state);
-  if (!session) return res.redirect('/?fb_error=invalid_state');
+  if (!session) return res.redirect('/dashboard?fb_error=invalid_state');
   pendingOAuthSessions.delete(state);
 
   try {
@@ -696,10 +703,10 @@ app.get('/auth/facebook/callback', async (req, res) => {
       createdAt: Date.now()
     });
 
-    res.redirect(`/?connect_session=${encodeURIComponent(selectKey)}`);
+    res.redirect(`/dashboard?connect_session=${encodeURIComponent(selectKey)}`);
   } catch (err) {
     console.error('FB OAuth Error:', err.response?.data || err.message);
-    res.redirect('/?fb_error=oauth_failed');
+    res.redirect('/dashboard?fb_error=oauth_failed');
   }
 });
 
@@ -751,7 +758,7 @@ async function callOpenRouterText(systemPrompt, userText) {
   const response = await axios.post(
     '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
     {
-      model: process.env.OPENROUTER_TEXT_MODEL,
+      model: process.env.OPENROUTER_TEXT_MODEL || 'openai/gpt-4o-mini',
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userText }
@@ -771,7 +778,7 @@ async function callOpenRouterVision(systemPrompt, imageUrl, promptText) {
   const response = await axios.post(
     '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
     {
-      model: process.env.OPENROUTER_VISION_MODEL,
+      model: process.env.OPENROUTER_VISION_MODEL || 'openai/gpt-4o-mini',
       messages: [
         { role: 'system', content: systemPrompt },
         {
@@ -795,7 +802,7 @@ async function callOpenRouterVision(systemPrompt, imageUrl, promptText) {
 
 async function sendFacebookMessage(pageAccessToken, recipientId, text) {
   await axios.post(
-    `[https://graph.facebook.com/v20.0/me/messages?access_token=$](https://graph.facebook.com/v20.0/me/messages?access_token=$){pageAccessToken}`,
+    `[https://graph.facebook.com/v20.0/me/messages?access_token=$](https://graph.facebook.com/v20.0/me/messages?access_token=$){encodeURIComponent(pageAccessToken)}`,
     {
       recipient: { id: recipientId },
       message: { text }
