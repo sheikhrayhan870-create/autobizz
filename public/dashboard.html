@@ -171,6 +171,114 @@
     </div>
   </div>
 
+  <!-- PHONE / WHATSAPP OTP VERIFICATION MODAL -->
+  <div id="otpVerifyModal" style="display:none;position:fixed;inset:0;z-index:90;background:rgba(15,23,42,.65);align-items:center;justify-content:center;padding:16px">
+    <div style="width:100%;max-width:420px;background:#fff;border-radius:16px;padding:24px;box-shadow:0 20px 45px rgba(0,0,0,.28);font-family:system-ui,sans-serif">
+      <h3 style="margin:0 0 6px;font-size:19px;font-weight:700;color:#0f172a">মোবাইল নম্বর যাচাই করুন</h3>
+      <p style="margin:0 0 14px;font-size:13px;color:#475569">ড্যাশবোর্ড ব্যবহার শুরু করতে আপনার নম্বর ও ৬-ডিজিট OTP ভেরিফাই করুন।</p>
+
+      <div id="otpAlert" style="display:none;padding:10px 12px;border-radius:10px;font-size:13px;margin-bottom:12px"></div>
+
+      <div style="display:flex;gap:8px;margin-bottom:12px">
+        <input id="otpPhoneInput" type="tel" maxlength="11" placeholder="01XXXXXXXXX"
+          style="flex:1;padding:10px 12px;border:1px solid #cbd5e1;border-radius:10px;font-size:14px" />
+        <button id="sendOtpBtn" type="button"
+          style="padding:10px 14px;border:0;border-radius:10px;background:#4f46e5;color:#fff;font-weight:600;font-size:13px;cursor:pointer">
+          কোড পাঠান
+        </button>
+      </div>
+
+      <div style="display:flex;gap:12px;font-size:13px;color:#334155;margin-bottom:14px">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="radio" name="otpChannel" value="whatsapp" checked /> WhatsApp
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="radio" name="otpChannel" value="sms" /> SMS
+        </label>
+      </div>
+
+      <div style="display:flex;gap:8px">
+        <input id="otpCodeInput" type="text" maxlength="6" placeholder="৬-ডিজিট কোড"
+          style="flex:1;padding:10px 12px;border:1px solid #cbd5e1;border-radius:10px;font-size:14px;letter-spacing:3px" />
+        <button id="verifyOtpBtn" type="button"
+          style="padding:10px 16px;border:0;border-radius:10px;background:#0f172a;color:#fff;font-weight:600;font-size:13px;cursor:pointer">
+          ভেরিফাই
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+  (async function initOtpGate() {
+    const modal = document.getElementById('otpVerifyModal');
+    const alertEl = document.getElementById('otpAlert');
+    const phoneInput = document.getElementById('otpPhoneInput');
+    const codeInput = document.getElementById('otpCodeInput');
+    const sendBtn = document.getElementById('sendOtpBtn');
+    const verifyBtn = document.getElementById('verifyOtpBtn');
+
+    function showOtpAlert(msg, ok = false) {
+      alertEl.textContent = msg;
+      alertEl.style.display = 'block';
+      alertEl.style.background = ok ? '#ecfdf5' : '#fef2f2';
+      alertEl.style.color = ok ? '#065f46' : '#991b1b';
+    }
+
+    try {
+      const res = await fetch('/api/auth/me');
+      if (res.status === 401) {
+        window.location.href = '/login';
+        return;
+      }
+      const data = await res.json();
+      if (data.user && !data.user.is_phone_verified) {
+        if (data.user.phone) phoneInput.value = data.user.phone;
+        modal.style.display = 'flex';
+      } else {
+        modal.style.display = 'none';
+      }
+    } catch (_) {}
+
+    sendBtn.addEventListener('click', async () => {
+      const channel = document.querySelector('input[name="otpChannel"]:checked')?.value || 'whatsapp';
+      sendBtn.disabled = true;
+      try {
+        const res = await fetch('/api/auth/send-otp', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phone: phoneInput.value.trim(), channel })
+        });
+        const data = await res.json();
+        if (!res.ok) return showOtpAlert(data.error || 'কোড পাঠানো যায়নি।');
+        const extra = data.dev_otp ? ` (Test OTP: ${data.dev_otp})` : '';
+        showOtpAlert((data.message || 'OTP পাঠানো হয়েছে।') + extra, true);
+      } catch {
+        showOtpAlert('সার্ভারে সমস্যা হয়েছে।');
+      } finally {
+        sendBtn.disabled = false;
+      }
+    });
+
+    verifyBtn.addEventListener('click', async () => {
+      verifyBtn.disabled = true;
+      try {
+        const res = await fetch('/api/auth/verify-otp', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: codeInput.value.trim() })
+        });
+        const data = await res.json();
+        if (!res.ok) return showOtpAlert(data.error || 'ভেরিফিকেশন ব্যর্থ।');
+        modal.style.display = 'none';
+      } catch {
+        showOtpAlert('সার্ভারে সমস্যা হয়েছে।');
+      } finally {
+        verifyBtn.disabled = false;
+      }
+    });
+  })();
+  </script>
+
   <script src="/app.js"></script>
 </body>
 </html>
