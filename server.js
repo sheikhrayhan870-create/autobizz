@@ -561,12 +561,31 @@ async function chargeConversationCreditIfNeeded(page, senderId) {
 // --- Dashboard APIs ---
 app.get('/api/pages', async (req, res) => {
   try {
-    const r = await pool.query(
-      `SELECT p.*, u.name AS owner_name, u.credits_balance
-       FROM connected_pages p
-       LEFT JOIN users u ON u.id = p.owner_id
-       ORDER BY p.id DESC`
-    );
+    const cookies = parseCookies(req);
+    const userId = cookies.autobizz_user;
+
+    let isAdmin = false;
+    if (userId) {
+      const u = await pool.query('SELECT role FROM users WHERE id = $1 LIMIT 1', [userId]);
+      isAdmin = u.rows[0]?.role === 'admin' || u.rows[0]?.role === 'super_admin';
+    }
+
+    const r = userId && !isAdmin
+      ? await pool.query(
+          `SELECT p.*, u.name AS owner_name, u.credits_balance
+           FROM connected_pages p
+           LEFT JOIN users u ON u.id = p.owner_id
+           WHERE p.owner_id = $1
+           ORDER BY p.id DESC`,
+          [userId]
+        )
+      : await pool.query(
+          `SELECT p.*, u.name AS owner_name, u.credits_balance
+           FROM connected_pages p
+           LEFT JOIN users u ON u.id = p.owner_id
+           ORDER BY p.id DESC`
+        );
+
     res.json(r.rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -685,18 +704,37 @@ app.get('/api/dashboard/overview', async (req, res) => {
 
 app.get('/api/inbox', async (req, res) => {
   const pageId = req.query.page_id;
+  if (!pageId) return res.status(400).json({ error: 'page_id required' });
   try {
     const threads = await pool.query(
       `SELECT DISTINCT ON (m.sender_id)
-         m.sender_id, m.incoming_text, m.ai_reply, m.created_at,
-         c.human_paused_until, c.sender_name, c.sender_avatar_url
+         m.sender_id,
+         m.incoming_text,
+         m.ai_reply,
+         m.created_at,
+         c.human_paused_until,
+         c.sender_name,
+         c.sender_avatar_url
        FROM messages m
-       LEFT JOIN conversations c ON c.page_id = m.page_id AND c.sender_id = m.sender_id
+       LEFT JOIN conversations c
+         ON c.page_id = m.page_id AND c.sender_id = m.sender_id
        WHERE m.page_id = $1
        ORDER BY m.sender_id, m.created_at DESC`,
       [pageId]
     );
-    res.json(threads.rows);
+
+    const now = Date.now();
+    const enriched = threads.rows.map((t) => {
+      const lastMs = t.created_at ? new Date(t.created_at).getTime() : 0;
+      const within24h = lastMs > 0 && now - lastMs < 24 * 60 * 60 * 1000;
+      return {
+        ...t,
+        display_name: t.sender_name || `Customer #${String(t.sender_id).slice(-6)}`,
+        window_open: within24h
+      };
+    });
+
+    res.json(enriched);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -908,7 +946,7 @@ app.get('/auth/facebook', (req, res) => {
   ].join(',');
 
   const authUrl =
-   'https://www.facebook.com/v20.0/dialog/oauth' +
+    '[https://www.facebook.com/v20.0/dialog/oauth](https://www.facebook.com/v20.0/dialog/oauth)' +
     `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
     `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
     `&state=${encodeURIComponent(state)}` +
@@ -926,7 +964,7 @@ app.get('/auth/facebook/callback', async (req, res) => {
   pendingOAuthSessions.delete(state);
 
   try {
- const tokenRes = await axios.get('https://graph.facebook.com/v20.0/oauth/access_token', {
+    const tokenRes = await axios.get('[https://graph.facebook.com/v20.0/oauth/access_token](https://graph.facebook.com/v20.0/oauth/access_token)', {
       params: {
         client_id: process.env.META_APP_ID,
         client_secret: process.env.META_APP_SECRET,
