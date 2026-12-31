@@ -1,283 +1,118 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AutoBiz — AI Inbox & Orders</title>
+  <title>AutoBiz — Inbox & Ops</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="dot"></span>
-      <strong>AutoBiz</strong>
-      <small>AI Ops</small>
-    </div>
-    <div class="controls">
-      <select id="pageSelect"></select>
-      <a id="connectPageBtn" class="btn ok" href="/auth/facebook">+ Connect Page</a>
-      <div class="tabs">
-        <button data-tab="overview" class="active">Overview</button>
-        <button data-tab="inbox">Inbox</button>
-        <button data-tab="orders">Orders</button>
-        <button data-tab="ai">AI & Products</button>
-        <button data-tab="super">Super Admin</button>
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="brand-row">
+        <div class="brand-left">
+          <span class="brand-dot"></span>
+          <span class="brand-title">AutoBiz</span>
+        </div>
+        <button id="connectPageBtn" class="btn-connect-sm" type="button">+ Connect</button>
       </div>
-    </div>
-  </header>
 
-  <main class="container">
-    <!-- OVERVIEW -->
-    <section id="tab-overview" class="tab-panel active">
-      <div class="kpi-grid" id="kpiGrid"></div>
-      <div class="charts-grid">
-        <div class="card">
-          <h3>Conversation Workload</h3>
-          <div id="workloadBars" class="bars"></div>
-        </div>
-        <div class="card">
-          <h3>Credit Transactions</h3>
-          <ul id="txList" class="tx-list"></ul>
+      <div class="page-switcher">
+        <img id="activePageLogo" class="page-logo" src="" alt="Page logo" />
+        <select id="pageSelect" aria-label="Connected Page"></select>
+      </div>
+
+      <nav class="nav-group">
+        <div class="nav-label">Workspace</div>
+        <button class="nav-item active" data-tab="inbox" type="button">💬 Inbox</button>
+        <button class="nav-item" data-tab="orders" type="button">📦 Orders</button>
+        <button class="nav-item" data-tab="overview" type="button">📊 Analytics</button>
+      </nav>
+
+      <nav class="nav-group">
+        <div class="nav-label">AI Knowledge</div>
+        <button class="nav-item" data-tab="products" type="button">🛍️ Products</button>
+        <button class="nav-item" data-tab="settings" type="button">⚙️ Settings</button>
+        <button class="nav-item" data-tab="admin" type="button">🛡️ Super Admin</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="credit-box">
+          <div class="credit-top">
+            <span>Credit Balance</span>
+            <strong id="creditBalance">0.0</strong>
+          </div>
+          <small id="creditSub">Active workspace</small>
         </div>
       </div>
-    </section>
+    </aside>
 
-    <!-- INBOX (HUMAN TAKEOVER) -->
-    <section id="tab-inbox" class="tab-panel">
-      <div class="inbox-grid">
-        <div class="card">
-          <h3>Conversations</h3>
-          <div id="threadList"></div>
+    <!-- Main Content -->
+    <main class="main-area">
+      <!-- Inbox View (3-pane) -->
+      <section id="tab-inbox" class="tab-panel active inbox-grid">
+        <div class="thread-col">
+          <div class="col-header">
+            <h3>Inbox</h3>
+            <span id="threadCount" class="badge">0</span>
+          </div>
+          <input id="threadSearch" class="search-input" type="text" placeholder="Search name or ID..." />
+          <div id="conversationList" class="thread-list"></div>
         </div>
-        <div class="card">
-          <div class="row-between">
-            <h3 id="activeSenderTitle">Select a chat</h3>
-            <div class="row-gap">
-              <button id="pauseAiBtn" class="btn warn">Pause AI (60m)</button>
-              <button id="resumeAiBtn" class="btn ok">Enable AI</button>
+
+        <div class="chat-col">
+          <div class="chat-topbar">
+            <div class="customer-meta">
+              <img id="activeCustomerAvatar" class="avatar" src="" alt="" />
+              <div id="activeCustomerFallback" class="avatar-fallback">F</div>
+              <div>
+                <div id="activeCustomerName" class="customer-name">Select a conversation</div>
+                <div id="activeCustomerId" class="customer-sub">ID: —</div>
+              </div>
+            </div>
+            <div class="chat-actions">
+              <button id="pauseAiBtn" class="btn-outline" type="button">Pause AI (60m)</button>
+              <button id="enableAiBtn" class="btn-primary-sm" type="button">Enable AI</button>
             </div>
           </div>
-          <div id="messageThread" class="thread"></div>
-          <form id="humanReplyForm" class="reply-box">
-            <input id="humanReplyInput" placeholder="Write human reply..." required />
-            <button class="btn primary" type="submit">Send</button>
+
+          <div id="messageThread" class="message-thread"></div>
+
+          <form id="replyForm" class="reply-bar">
+            <input id="replyInput" type="text" placeholder="Write human reply..." autocomplete="off" />
+            <button type="submit" class="btn-send">Send</button>
           </form>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <!-- ORDERS -->
-    <section id="tab-orders" class="tab-panel">
-      <div class="card">
-        <div class="row-between">
-          <h3>Orders</h3>
-          <button id="newOrderToggle" class="btn primary">+ Add Order</button>
-        </div>
-        <form id="orderForm" class="order-form hidden">
-          <input name="customer_name" placeholder="Name" required />
-          <input name="phone" placeholder="Phone" required />
-          <input name="address" placeholder="Address" required />
-          <input name="product_name" placeholder="Product" required />
-          <input name="quantity" type="number" min="1" value="1" required />
-          <input name="amount" type="number" step="0.01" placeholder="Amount" required />
-          <input name="note" placeholder="Note" />
-          <button class="btn ok" type="submit">Save</button>
-        </form>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Actions</th>
-                <th>ID</th>
-                <th>Date Time</th>
-                <th>Status</th>
-                <th>Name</th>
-                <th>Phone</th>
-                <th>Address</th>
-                <th>Product</th>
-                <th>Quantity</th>
-                <th>Amount</th>
-                <th>Note</th>
-                <th>Is Cancelled</th>
-              </tr>
-            </thead>
-            <tbody id="ordersBody"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
+      <!-- Other Tabs -->
+      <section id="tab-overview" class="tab-panel card-panel">
+        <h2>Analytics</h2>
+        <div id="overviewStats" class="stats-grid"></div>
+      </section>
 
-    <!-- AI & PRODUCTS -->
-    <section id="tab-ai" class="tab-panel">
-      <div class="two-col">
-        <div class="card">
-          <h3>System Instruction & Settings</h3>
-          <label>System Instruction</label>
-          <textarea id="systemPromptInput" rows="7"></textarea>
-          <div class="row-gap mt">
-            <label><input type="checkbox" id="aiEnabledCheck" /> AI Active</label>
-            <label><input type="checkbox" id="autoPauseCheck" /> Auto Pause on Human</label>
-          </div>
-          <div class="row-gap mt">
-            <input id="pauseMinutesInput" type="number" min="1" placeholder="Pause mins" />
-            <input id="delaySecInput" type="number" min="0" placeholder="Reply delay (s)" />
-            <button id="saveSettingsBtn" class="btn primary">Save</button>
-          </div>
-        </div>
-        <div class="card">
-          <h3>Products</h3>
-          <form id="productForm" class="stack">
-            <input name="name" placeholder="Product name" required />
-            <input name="price" type="number" step="0.01" placeholder="Price (Tk)" required />
-            <input name="description" placeholder="Short description" />
-            <button class="btn ok" type="submit">Add Product</button>
-          </form>
-          <ul id="productList" class="tx-list mt"></ul>
-        </div>
-      </div>
-    </section>
+      <section id="tab-orders" class="tab-panel card-panel">
+        <h2>Orders</h2>
+        <div id="ordersTableWrap"></div>
+      </section>
 
-    <!-- SUPER ADMIN -->
-    <section id="tab-super" class="tab-panel">
-      <div class="card">
-        <h3>Super Admin — Users & Credits</h3>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>Email</th>
-                <th>Role</th>
-                <th>Credits</th>
-                <th>Status</th>
-                <th>Top-up CR</th>
-              </tr>
-            </thead>
-            <tbody id="usersBody"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-  </main>
+      <section id="tab-products" class="tab-panel card-panel">
+        <h2>Products</h2>
+        <div id="productsWrap"></div>
+      </section>
 
-  <!-- FACEBOOK PAGE CONNECT MODAL -->
-  <div id="fbConnectModal" class="card hidden" style="position:fixed;inset:0;margin:auto;max-width:480px;height:fit-content;z-index:50;box-shadow:0 12px 32px rgba(0,0,0,.25);background:#fff">
-    <h3>Select Facebook Pages</h3>
-    <p style="margin:6px 0 12px;font-size:13px;color:#555">Choose which pages to connect and subscribe to webhook.</p>
-    <div id="fbPagesList" class="stack" style="gap:8px;max-height:260px;overflow:auto"></div>
-    <div class="row-gap mt" style="margin-top:14px">
-      <button id="confirmFbConnect" class="btn ok" type="button">Connect Selected</button>
-      <button id="closeFbModal" class="btn" type="button">Close</button>
-    </div>
+      <section id="tab-settings" class="tab-panel card-panel">
+        <h2>Page Settings</h2>
+        <div id="settingsWrap"></div>
+      </section>
+
+      <section id="tab-admin" class="tab-panel card-panel">
+        <h2>Super Admin</h2>
+        <div id="adminWrap"></div>
+      </section>
+    </main>
   </div>
-
-  <!-- PHONE / WHATSAPP OTP VERIFICATION MODAL -->
-  <div id="otpVerifyModal" style="display:none;position:fixed;inset:0;z-index:90;background:rgba(15,23,42,.65);align-items:center;justify-content:center;padding:16px">
-    <div style="width:100%;max-width:420px;background:#fff;border-radius:16px;padding:24px;box-shadow:0 20px 45px rgba(0,0,0,.28);font-family:system-ui,sans-serif">
-      <h3 style="margin:0 0 6px;font-size:19px;font-weight:700;color:#0f172a">মোবাইল নম্বর যাচাই করুন</h3>
-      <p style="margin:0 0 14px;font-size:13px;color:#475569">ড্যাশবোর্ড ব্যবহার শুরু করতে আপনার নম্বর ও ৬-ডিজিট OTP ভেরিফাই করুন।</p>
-
-      <div id="otpAlert" style="display:none;padding:10px 12px;border-radius:10px;font-size:13px;margin-bottom:12px"></div>
-
-      <div style="display:flex;gap:8px;margin-bottom:12px">
-        <input id="otpPhoneInput" type="tel" maxlength="11" placeholder="01XXXXXXXXX"
-          style="flex:1;padding:10px 12px;border:1px solid #cbd5e1;border-radius:10px;font-size:14px" />
-        <button id="sendOtpBtn" type="button"
-          style="padding:10px 14px;border:0;border-radius:10px;background:#4f46e5;color:#fff;font-weight:600;font-size:13px;cursor:pointer">
-          কোড পাঠান
-        </button>
-      </div>
-
-      <div style="display:flex;gap:12px;font-size:13px;color:#334155;margin-bottom:14px">
-        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
-          <input type="radio" name="otpChannel" value="whatsapp" checked /> WhatsApp
-        </label>
-        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
-          <input type="radio" name="otpChannel" value="sms" /> SMS
-        </label>
-      </div>
-
-      <div style="display:flex;gap:8px">
-        <input id="otpCodeInput" type="text" maxlength="6" placeholder="৬-ডিজিট কোড"
-          style="flex:1;padding:10px 12px;border:1px solid #cbd5e1;border-radius:10px;font-size:14px;letter-spacing:3px" />
-        <button id="verifyOtpBtn" type="button"
-          style="padding:10px 16px;border:0;border-radius:10px;background:#0f172a;color:#fff;font-weight:600;font-size:13px;cursor:pointer">
-          ভেরিফাই
-        </button>
-      </div>
-    </div>
-  </div>
-
-  <script>
-  (async function initOtpGate() {
-    const modal = document.getElementById('otpVerifyModal');
-    const alertEl = document.getElementById('otpAlert');
-    const phoneInput = document.getElementById('otpPhoneInput');
-    const codeInput = document.getElementById('otpCodeInput');
-    const sendBtn = document.getElementById('sendOtpBtn');
-    const verifyBtn = document.getElementById('verifyOtpBtn');
-
-    function showOtpAlert(msg, ok = false) {
-      alertEl.textContent = msg;
-      alertEl.style.display = 'block';
-      alertEl.style.background = ok ? '#ecfdf5' : '#fef2f2';
-      alertEl.style.color = ok ? '#065f46' : '#991b1b';
-    }
-
-    try {
-      const res = await fetch('/api/auth/me');
-      if (res.status === 401) {
-        window.location.href = '/login';
-        return;
-      }
-      const data = await res.json();
-      if (data.user && !data.user.is_phone_verified) {
-        if (data.user.phone) phoneInput.value = data.user.phone;
-        modal.style.display = 'flex';
-      } else {
-        modal.style.display = 'none';
-      }
-    } catch (_) {}
-
-    sendBtn.addEventListener('click', async () => {
-      const channel = document.querySelector('input[name="otpChannel"]:checked')?.value || 'whatsapp';
-      sendBtn.disabled = true;
-      try {
-        const res = await fetch('/api/auth/send-otp', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ phone: phoneInput.value.trim(), channel })
-        });
-        const data = await res.json();
-        if (!res.ok) return showOtpAlert(data.error || 'কোড পাঠানো যায়নি।');
-        const extra = data.dev_otp ? ` (Test OTP: ${data.dev_otp})` : '';
-        showOtpAlert((data.message || 'OTP পাঠানো হয়েছে।') + extra, true);
-      } catch {
-        showOtpAlert('সার্ভারে সমস্যা হয়েছে।');
-      } finally {
-        sendBtn.disabled = false;
-      }
-    });
-
-    verifyBtn.addEventListener('click', async () => {
-      verifyBtn.disabled = true;
-      try {
-        const res = await fetch('/api/auth/verify-otp', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code: codeInput.value.trim() })
-        });
-        const data = await res.json();
-        if (!res.ok) return showOtpAlert(data.error || 'ভেরিফিকেশন ব্যর্থ।');
-        modal.style.display = 'none';
-      } catch {
-        showOtpAlert('সার্ভারে সমস্যা হয়েছে।');
-      } finally {
-        verifyBtn.disabled = false;
-      }
-    });
-  })();
-  </script>
 
   <script src="/app.js"></script>
 </body>
