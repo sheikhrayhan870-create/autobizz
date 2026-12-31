@@ -26,17 +26,23 @@ function setAvatar(imgEl, fallbackEl, url, label) {
 function renderActivePageLogo() {
   const page = pages.find((p) => String(p.page_id) === String(activePageId));
   const logoEl = document.getElementById('activePageLogo');
-  if (!logoEl) return;
+  const subEl = document.getElementById('creditSub');
 
-  if (page?.page_picture_url) {
-    logoEl.src = page.page_picture_url;
-    logoEl.style.display = 'inline-block';
-    logoEl.onerror = () => {
+  if (logoEl) {
+    if (page?.page_picture_url) {
+      logoEl.src = page.page_picture_url;
+      logoEl.style.display = 'inline-block';
+      logoEl.onerror = () => {
+        logoEl.style.display = 'none';
+      };
+    } else {
+      logoEl.removeAttribute('src');
       logoEl.style.display = 'none';
-    };
-  } else {
-    logoEl.removeAttribute('src');
-    logoEl.style.display = 'none';
+    }
+  }
+
+  if (subEl && page) {
+    subEl.textContent = `${page.page_name || 'Page'} · ID: ${page.page_id}`;
   }
 
   const balEl = document.getElementById('creditBalance');
@@ -122,22 +128,23 @@ function renderThreads() {
   const filtered = (threads || []).filter(
     (t) =>
       String(t.sender_name || '').toLowerCase().includes(q) ||
-      String(t.sender_id || '').toLowerCase().includes(q)
+      String(t.sender_id || '').toLowerCase().includes(q) ||
+      String(t.incoming_text || '').toLowerCase().includes(q)
   );
 
   document.getElementById('threadCount').textContent = String(filtered.length);
   listEl.innerHTML = '';
 
   filtered.forEach((t) => {
-    const displayName = t.sender_name || `ID: ${t.sender_id}`;
+    const title = t.sender_name || 'Facebook Customer';
     const item = document.createElement('div');
     item.className = `thread-item ${String(t.sender_id) === String(activeSenderId) ? 'active' : ''}`;
     item.innerHTML = `
       <img class="avatar t-img" src="${t.sender_avatar_url || ''}" style="${t.sender_avatar_url ? '' : 'display:none'}" />
-      <div class="avatar-fallback t-fb" style="${t.sender_avatar_url ? 'display:none' : ''}">${displayName.charAt(0).toUpperCase()}</div>
+      <div class="avatar-fallback t-fb" style="${t.sender_avatar_url ? 'display:none' : ''}">${title.charAt(0).toUpperCase()}</div>
       <div style="min-width:0;flex:1">
-        <div class="customer-name">${displayName}</div>
-        <div class="customer-sub">ID: ${t.sender_id}</div>
+        <div class="customer-name">${title}</div>
+        <div class="customer-sub">ID: <strong>${t.sender_id}</strong> ${t.window_open === false ? '· 24h expired' : ''}</div>
         <div class="customer-sub" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${t.incoming_text || t.ai_reply || ''}</div>
       </div>
     `;
