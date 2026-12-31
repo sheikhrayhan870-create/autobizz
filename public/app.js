@@ -49,8 +49,15 @@ function switchTab(tabName) {
   document.querySelectorAll('.nav-item').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.tab === tabName);
   });
+
   document.querySelectorAll('.tab-panel').forEach((panel) => {
-    panel.classList.toggle('active', panel.id === `tab-${tabName}`);
+    const isMatch = panel.id === `tab-${tabName}`;
+    panel.classList.toggle('active', isMatch);
+    panel.style.display = isMatch
+      ? panel.classList.contains('inbox-grid')
+        ? 'grid'
+        : 'block'
+      : 'none';
   });
 
   if (tabName === 'inbox') loadInbox();
@@ -200,7 +207,7 @@ async function selectThread(senderId) {
       if (m.ai_reply) {
         const d = document.createElement('div');
         d.className = m.ai_reply === '[HUMAN_REPLY]' ? 'bubble human' : 'bubble ai';
-        d.textContent = m.ai_reply === '[HUMAN_REPLY]' ? (m.incoming_text || 'Human reply') : m.ai_reply;
+        d.textContent = m.ai_reply === '[HUMAN_REPLY]' ? m.incoming_text || 'Human reply' : m.ai_reply;
         box.appendChild(d);
       }
     });
@@ -298,6 +305,8 @@ async function loadAdminUsers() {
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
+  switchTab('inbox');
+
   document.querySelectorAll('.nav-item').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
