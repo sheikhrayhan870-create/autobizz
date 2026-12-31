@@ -277,7 +277,7 @@ app.post('/api/auth/send-otp', async (req, res) => {
   const phone = String(req.body?.phone || '').trim();
   const channel = req.body?.channel === 'sms' ? 'sms' : 'whatsapp';
   if (!/^01[3-9][0-9]{8}$/.test(phone)) {
-    return res.status(400).json({ error: 'সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (01XXXXXXXXX)।' });
+    return res.status(400).json({ error: 'সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর দিন (01XXXXXXXXX)।' });
   }
 
   try {
@@ -340,6 +340,26 @@ app.post('/api/auth/verify-otp', async (req, res) => {
   }
 });
 
+// --- Helper: Fetch Facebook User Profile (Name & Avatar) ---
+async function fetchFacebookUserProfile(senderId, pageAccessToken) {
+  try {
+    const r = await axios.get(`[https://graph.facebook.com/v20.0/$](https://graph.facebook.com/v20.0/$){senderId}`, {
+      params: {
+        fields: 'first_name,last_name,profile_pic',
+        access_token: pageAccessToken
+      }
+    });
+    const fullName = [r.data.first_name, r.data.last_name].filter(Boolean).join(' ').trim();
+    return {
+      name: fullName || null,
+      avatar: r.data.profile_pic || null
+    };
+  } catch (err) {
+    console.error('FB Profile fetch error:', err.response?.data || err.message);
+    return { name: null, avatar: null };
+  }
+}
+
 // --- Meta Webhooks ---
 app.get('/webhooks/meta', (req, res) => {
   const mode = req.query['hub.mode'];
@@ -389,10 +409,26 @@ app.post('/webhooks/meta', async (req, res) => {
       );
 
       const convRes = await pool.query(
-        'SELECT human_paused_until FROM conversations WHERE page_id = $1 AND sender_id = $2',
+        'SELECT sender_name, sender_avatar_url, human_paused_until FROM conversations WHERE page_id = $1 AND sender_id = $2',
         [pageId, senderId]
       );
-      const pausedUntil = convRes.rows[0]?.human_paused_until;
+      const convRow = convRes.rows[0];
+
+      // Fetch & save customer profile if missing
+      if (!convRow?.sender_name) {
+        const profile = await fetchFacebookUserProfile(senderId, page.page_access_token);
+        if (profile.name || profile.avatar) {
+          await pool.query(
+            `UPDATE conversations
+             SET sender_name = COALESCE($3, sender_name),
+                 sender_avatar_url = COALESCE($4, sender_avatar_url)
+             WHERE page_id = $1 AND sender_id = $2`,
+            [pageId, senderId, profile.name, profile.avatar]
+          );
+        }
+      }
+
+      const pausedUntil = convRow?.human_paused_until;
       const isHumanPaused = pausedUntil && new Date(pausedUntil) > new Date();
 
       const msgType =
@@ -654,7 +690,7 @@ app.get('/api/inbox', async (req, res) => {
     const threads = await pool.query(
       `SELECT DISTINCT ON (m.sender_id)
          m.sender_id, m.incoming_text, m.ai_reply, m.created_at,
-         c.human_paused_until
+         c.human_paused_until, c.sender_name, c.sender_avatar_url
        FROM messages m
        LEFT JOIN conversations c ON c.page_id = m.page_id AND c.sender_id = m.sender_id
        WHERE m.page_id = $1
@@ -902,7 +938,10 @@ app.get('/auth/facebook/callback', async (req, res) => {
 
     const userAccessToken = tokenRes.data.access_token;
     const pagesRes = await axios.get('[https://graph.facebook.com/v20.0/me/accounts](https://graph.facebook.com/v20.0/me/accounts)', {
-      params: { access_token: userAccessToken, fields: 'id,name,access_token' }
+      params: {
+        access_token: userAccessToken,
+        fields: 'id,name,access_token,picture.type(large){url}'
+      }
     });
 
     const selectKey = crypto.randomBytes(16).toString('hex');
@@ -922,7 +961,11 @@ app.get('/auth/facebook/callback', async (req, res) => {
 app.get('/api/facebook/selectable-pages', (req, res) => {
   const data = pendingOAuthSessions.get(req.query.session);
   if (!data) return res.status(404).json({ error: 'Session expired' });
-  res.json(data.pages.map((p) => ({ id: p.id, name: p.name })));
+  res.json(data.pages.map((p) => ({
+    id: p.id,
+    name: p.name,
+    picture_url: p.picture?.data?.url || null
+  })));
 });
 
 app.post('/api/facebook/connect-pages', async (req, res) => {
@@ -941,16 +984,18 @@ app.post('/api/facebook/connect-pages', async (req, res) => {
         { params: { subscribed_fields: 'messages,messaging_postbacks', access_token: p.access_token } }
       );
 
+      const picUrl = p.picture?.data?.url || null;
       const r = await pool.query(
-        `INSERT INTO connected_pages (page_id, page_name, page_access_token, owner_id, is_active, ai_enabled)
-         VALUES ($1, $2, $3, $4, true, true)
+        `INSERT INTO connected_pages (page_id, page_name, page_picture_url, page_access_token, owner_id, is_active, ai_enabled)
+         VALUES ($1, $2, $3, $4, $5, true, true)
          ON CONFLICT (page_id)
          DO UPDATE SET page_name = EXCLUDED.page_name,
+                       page_picture_url = EXCLUDED.page_picture_url,
                        page_access_token = EXCLUDED.page_access_token,
                        owner_id = COALESCE(EXCLUDED.owner_id, connected_pages.owner_id),
                        is_active = true
-         RETURNING page_id, page_name, is_active`,
-        [String(p.id), p.name, p.access_token, data.ownerId || null]
+         RETURNING page_id, page_name, page_picture_url, is_active`,
+        [String(p.id), p.name, picUrl, p.access_token, data.ownerId || null]
       );
       saved.push(r.rows[0]);
     }
