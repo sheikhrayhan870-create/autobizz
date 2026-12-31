@@ -908,7 +908,7 @@ app.get('/auth/facebook', (req, res) => {
   ].join(',');
 
   const authUrl =
-    '[https://www.facebook.com/v20.0/dialog/oauth](https://www.facebook.com/v20.0/dialog/oauth)' +
+   'https://www.facebook.com/v20.0/dialog/oauth' +
     `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
     `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
     `&state=${encodeURIComponent(state)}` +
@@ -926,7 +926,7 @@ app.get('/auth/facebook/callback', async (req, res) => {
   pendingOAuthSessions.delete(state);
 
   try {
-    const tokenRes = await axios.get('[https://graph.facebook.com/v20.0/oauth/access_token](https://graph.facebook.com/v20.0/oauth/access_token)', {
+ const tokenRes = await axios.get('https://graph.facebook.com/v20.0/oauth/access_token', {
       params: {
         client_id: process.env.META_APP_ID,
         client_secret: process.env.META_APP_SECRET,
