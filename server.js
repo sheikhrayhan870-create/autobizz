@@ -570,21 +570,22 @@ app.get('/api/pages', async (req, res) => {
       isAdmin = u.rows[0]?.role === 'admin' || u.rows[0]?.role === 'super_admin';
     }
 
-    const r = userId && !isAdmin
-      ? await pool.query(
-          `SELECT p.*, u.name AS owner_name, u.credits_balance
-           FROM connected_pages p
-           LEFT JOIN users u ON u.id = p.owner_id
-           WHERE p.owner_id = $1
-           ORDER BY p.id DESC`,
-          [userId]
-        )
-      : await pool.query(
-          `SELECT p.*, u.name AS owner_name, u.credits_balance
-           FROM connected_pages p
-           LEFT JOIN users u ON u.id = p.owner_id
-           ORDER BY p.id DESC`
-        );
+    const r =
+      userId && !isAdmin
+        ? await pool.query(
+            `SELECT p.*, u.name AS owner_name, u.credits_balance
+             FROM connected_pages p
+             LEFT JOIN users u ON u.id = p.owner_id
+             WHERE p.owner_id = $1
+             ORDER BY p.id DESC`,
+            [userId]
+          )
+        : await pool.query(
+            `SELECT p.*, u.name AS owner_name, u.credits_balance
+             FROM connected_pages p
+             LEFT JOIN users u ON u.id = p.owner_id
+             ORDER BY p.id DESC`
+          );
 
     res.json(r.rows);
   } catch (err) {
