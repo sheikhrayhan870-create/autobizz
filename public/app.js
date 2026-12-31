@@ -1,6 +1,7 @@
 let pages = [];
 let activePageId = '';
 let activeSenderId = '';
+let inboxThreads = [];
 
 const $ = (s) => document.querySelector(s);
 
@@ -10,6 +11,42 @@ async function api(url, opts = {}) {
     ...opts
   });
   return res.json();
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderAvatar(url, name, size = 36) {
+  if (url) {
+    return `<img src="${escapeHtml(url)}" alt="" style="width:${size}px;height:${size}px;border-radius:50%;object-fit:cover;flex-shrink:0;border:1px solid #e2e8f0" />`;
+  }
+  const initial = (name || 'F').trim().charAt(0).toUpperCase();
+  return `<div style="width:${size}px;height:${size}px;border-radius:50%;background:#4f46e5;color:#fff;font-weight:700;font-size:${Math.round(size * 0.42)}px;display:flex;align-items:center;justify-content:center;flex-shrink:0">${escapeHtml(initial)}</div>`;
+}
+
+function updateActivePageLogo() {
+  const sel = $('#pageSelect');
+  if (!sel) return;
+  let logoEl = $('#activePageLogo');
+  if (!logoEl) {
+    logoEl = document.createElement('img');
+    logoEl.id = 'activePageLogo';
+    logoEl.alt = '';
+    logoEl.style.cssText = 'width:28px;height:28px;border-radius:50%;object-fit:cover;border:1px solid #e2e8f0;margin-right:6px;vertical-align:middle;display:none';
+    sel.parentNode.insertBefore(logoEl, sel);
+  }
+  const activePage = pages.find((p) => String(p.page_id) === String(activePageId));
+  if (activePage?.page_picture_url) {
+    logoEl.src = activePage.page_picture_url;
+    logoEl.style.display = 'inline-block';
+  } else {
+    logoEl.style.display = 'none';
+  }
 }
 
 function initTabs() {
@@ -28,7 +65,7 @@ async function loadPages(preferredPageId = '') {
   pages = await api('/api/pages');
   const sel = $('#pageSelect');
   sel.innerHTML = pages
-    .map((p) => `<option value="${p.page_id}">${p.page_name || p.page_id}</option>`)
+    .map((p) => `<option value="${escapeHtml(p.page_id)}">${escapeHtml(p.page_name || p.page_id)}</option>`)
     .join('');
 
   if (preferredPageId && pages.some((p) => String(p.page_id) === String(preferredPageId))) {
@@ -38,9 +75,12 @@ async function loadPages(preferredPageId = '') {
   }
 
   sel.value = activePageId;
+  updateActivePageLogo();
+
   sel.onchange = () => {
     activePageId = sel.value;
     activeSenderId = '';
+    updateActivePageLogo();
     refreshAll();
   };
   await refreshAll();
@@ -73,34 +113,57 @@ async function loadOverview() {
     .join('');
 
   $('#txList').innerHTML = (d.credit_transactions || [])
-    .map((t) => `<li><span>${t.tx_type} — ${t.description || ''}</span><strong>${t.amount_cr} CR</strong></li>`)
+    .map((t) => `<li><span>${escapeHtml(t.tx_type)} — ${escapeHtml(t.description || '')}</span><strong>${t.amount_cr} CR</strong></li>`)
     .join('') || '<li>No transactions yet</li>';
 }
 
 async function loadInbox() {
   if (!activePageId) return;
-  const threads = await api(`/api/inbox?page_id=${encodeURIComponent(activePageId)}`);
-  $('#threadList').innerHTML = threads
+  inboxThreads = await api(`/api/inbox?page_id=${encodeURIComponent(activePageId)}`);
+  $('#threadList').innerHTML = inboxThreads
     .map((t) => {
       const paused = t.human_paused_until && new Date(t.human_paused_until) > new Date();
-      return `<div class="bubble" style="cursor:pointer" onclick="openThread('${t.sender_id}')">
-        <strong>${t.sender_id}</strong> ${paused ? '<small>(Human Paused)</small>' : ''}
-        <div>${t.incoming_text || ''}</div>
+      const displayName = t.sender_name || 'Facebook Customer';
+      const isSelected = String(t.sender_id) === String(activeSenderId);
+      return `<div class="bubble" style="cursor:pointer;display:flex;align-items:center;gap:10px;${isSelected ? 'border:1px solid #4f46e5;background:#eef2ff' : ''}" onclick="openThread('${escapeHtml(t.sender_id)}')">
+        ${renderAvatar(t.sender_avatar_url, displayName, 38)}
+        <div style="min-width:0;flex:1">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <strong style="font-size:14px">${escapeHtml(displayName)}</strong>
+            ${paused ? '<small style="color:#b45309;font-weight:600">(AI Paused)</small>' : ''}
+          </div>
+          <div style="font-size:11px;color:#64748b">ID: ${escapeHtml(t.sender_id)}</div>
+          <div style="font-size:13px;color:#334155;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px">${escapeHtml(t.incoming_text || '')}</div>
+        </div>
       </div>`;
     })
     .join('') || '<p>No conversations yet.</p>';
-  if (threads[0] && !activeSenderId) openThread(threads[0].sender_id);
+
+  if (inboxThreads[0] && !activeSenderId) {
+    openThread(inboxThreads[0].sender_id);
+  }
 }
 
 window.openThread = async function (senderId) {
   activeSenderId = senderId;
-  $('#activeSenderTitle').textContent = `Sender: ${senderId}`;
+  const thread = inboxThreads.find((t) => String(t.sender_id) === String(senderId));
+  const displayName = thread?.sender_name || 'Facebook Customer';
+
+  $('#activeSenderTitle').innerHTML = `
+    <div style="display:flex;align-items:center;gap:10px">
+      ${renderAvatar(thread?.sender_avatar_url, displayName, 36)}
+      <div>
+        <div style="font-size:15px;font-weight:700;line-height:1.2">${escapeHtml(displayName)}</div>
+        <div style="font-size:11px;color:#64748b;font-weight:400">ID: ${escapeHtml(senderId)}</div>
+      </div>
+    </div>`;
+
   const msgs = await api(`/api/messages/${encodeURIComponent(activePageId)}`);
-  const filtered = msgs.filter((m) => m.sender_id === senderId).reverse();
+  const filtered = msgs.filter((m) => String(m.sender_id) === String(senderId)).reverse();
   $('#messageThread').innerHTML = filtered
     .map((m) => `
-      <div class="bubble"><b>Customer:</b> ${m.incoming_text || ''}</div>
-      ${m.ai_reply ? `<div class="bubble ai"><b>${m.ai_reply === '[HUMAN_REPLY]' ? 'Human' : 'AI'}:</b> ${m.ai_reply}</div>` : ''}
+      <div class="bubble"><b>${escapeHtml(displayName)}:</b> ${escapeHtml(m.incoming_text || '')}</div>
+      ${m.ai_reply ? `<div class="bubble ai"><b>${m.ai_reply === '[HUMAN_REPLY]' ? 'Human' : 'AI'}:</b> ${escapeHtml(m.ai_reply)}</div>` : ''}
     `)
     .join('');
 };
@@ -152,13 +215,13 @@ async function loadOrders() {
               .join('')}
           </select>
         </td>
-        <td>${o.customer_name}</td>
-        <td>${o.phone}</td>
-        <td>${o.address}</td>
-        <td>${o.product_name}</td>
+        <td>${escapeHtml(o.customer_name)}</td>
+        <td>${escapeHtml(o.phone)}</td>
+        <td>${escapeHtml(o.address)}</td>
+        <td>${escapeHtml(o.product_name)}</td>
         <td>${o.quantity}</td>
         <td>${o.amount}</td>
-        <td>${o.note || ''}</td>
+        <td>${escapeHtml(o.note || '')}</td>
         <td>${o.is_cancelled ? 'Yes' : 'No'}</td>
       </tr>
     `)
@@ -201,7 +264,7 @@ async function loadAiAndProducts() {
   const q = activePageId ? `?page_id=${encodeURIComponent(activePageId)}` : '';
   const prods = await api(`/api/products${q}`);
   $('#productList').innerHTML = prods
-    .map((p) => `<li><span><b>${p.name}</b> — ${p.price} Tk</span><button class="btn danger" onclick="delProd(${p.id})">Delete</button></li>`)
+    .map((p) => `<li><span><b>${escapeHtml(p.name)}</b> — ${p.price} Tk</span><button class="btn danger" onclick="delProd(${p.id})">Delete</button></li>`)
     .join('');
 }
 
@@ -240,9 +303,9 @@ async function loadSuperAdmin() {
   $('#usersBody').innerHTML = users
     .map((u) => `
       <tr>
-        <td>${u.name}</td>
-        <td>${u.email}</td>
-        <td>${u.role}</td>
+        <td>${escapeHtml(u.name)}</td>
+        <td>${escapeHtml(u.email)}</td>
+        <td>${escapeHtml(u.role)}</td>
         <td>${u.credits_balance}</td>
         <td>${u.is_active ? 'Active' : 'Disabled'}</td>
         <td class="row-gap">
@@ -273,7 +336,7 @@ async function initFacebookOnboarding() {
 
   if (err) {
     alert(`Facebook connect failed: ${err}`);
-    history.replaceState({}, '', '/');
+    history.replaceState({}, '', '/dashboard');
   }
 
   if (!session) return;
@@ -281,21 +344,25 @@ async function initFacebookOnboarding() {
   const list = await api(`/api/facebook/selectable-pages?session=${encodeURIComponent(session)}`);
   if (list.error) {
     alert(list.error);
-    history.replaceState({}, '', '/');
+    history.replaceState({}, '', '/dashboard');
     return;
   }
 
   const modal = $('#fbConnectModal');
   const box = $('#fbPagesList');
   box.innerHTML = (list || [])
-    .map((p) => `<label style="display:flex;align-items:center;gap:8px"><input type="checkbox" value="${p.id}" checked /> <span>${p.name} (${p.id})</span></label>`)
+    .map((p) => `<label style="display:flex;align-items:center;gap:10px;padding:6px 4px;border-bottom:1px solid #f1f5f9">
+      <input type="checkbox" value="${escapeHtml(p.id)}" checked />
+      ${renderAvatar(p.picture_url, p.name, 30)}
+      <span><strong>${escapeHtml(p.name)}</strong> <small style="color:#64748b">(${escapeHtml(p.id)})</small></span>
+    </label>`)
     .join('') || '<p>No pages found.</p>';
 
   modal.classList.remove('hidden');
 
   $('#closeFbModal').onclick = () => {
     modal.classList.add('hidden');
-    history.replaceState({}, '', '/');
+    history.replaceState({}, '', '/dashboard');
   };
 
   $('#confirmFbConnect').onclick = async () => {
@@ -310,7 +377,7 @@ async function initFacebookOnboarding() {
     });
     if (res.ok) {
       modal.classList.add('hidden');
-      history.replaceState({}, '', '/');
+      history.replaceState({}, '', '/dashboard');
       alert('Successfully connected Facebook!');
       const firstConnected = res.connected?.[0]?.page_id || '';
       await loadPages(firstConnected);
