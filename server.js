@@ -947,12 +947,18 @@ app.get('/auth/facebook', (req, res) => {
     'pages_read_engagement'
   ].join(',');
 
-  const authUrl =
-    'https://www.facebook.com/v20.0/dialog/oauth' +
-    `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
-    `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
-    `&state=${encodeURIComponent(state)}` +
-    `&scope=${encodeURIComponent(scopes)}`;
+  const configId = process.env.META_CONFIG_ID;
+  const authUrl = configId
+    ? 'https://www.facebook.com/v20.0/dialog/oauth' +
+      `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
+      `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
+      `&state=${encodeURIComponent(state)}` +
+      `&config_id=${encodeURIComponent(configId)}`
+    : 'https://www.facebook.com/v20.0/dialog/oauth' +
+      `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
+      `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
+      `&state=${encodeURIComponent(state)}` +
+      `&scope=${encodeURIComponent(scopes)}`;
 
   res.redirect(authUrl);
 });
