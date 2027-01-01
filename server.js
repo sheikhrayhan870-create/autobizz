@@ -993,6 +993,20 @@ app.get('/auth/facebook/callback', async (req, res) => {
     const fbPages = Array.isArray(pagesRes.data?.data) ? pagesRes.data.data : [];
     console.log('FB me/accounts count:', fbPages.length, 'paging:', pagesRes.data?.paging || null);
 
+    if (fbPages.length === 0) {
+      try {
+        const meRes = await axios.get('https://graph.facebook.com/v20.0/me', {
+          params: { access_token: userAccessToken, fields: 'id,name' }
+        });
+        const bizRes = await axios.get('https://graph.facebook.com/v20.0/me/businesses', {
+          params: { access_token: userAccessToken, fields: 'id,name' }
+        });
+        console.log('FB token user:', meRes.data, 'businesses:', bizRes.data?.data || []);
+      } catch (diagErr) {
+        console.error('FB diag error:', diagErr.response?.data || diagErr.message);
+      }
+    }
+
     const selectKey = crypto.randomBytes(16).toString('hex');
     pendingOAuthSessions.set(selectKey, {
       ownerId: session.ownerId,
