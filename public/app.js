@@ -311,6 +311,84 @@ async function loadAdminUsers() {
       .join('') || '<p>No users.</p>';
 }
 
+async function handleOAuthRedirect() {
+  const params = new URLSearchParams(window.location.search);
+  const fbError = params.get('fb_error');
+  const session = params.get('connect_session');
+
+  if (fbError) {
+    alert(`Facebook connect failed: ${fbError}`);
+    window.history.replaceState({}, '', '/dashboard');
+    return;
+  }
+
+  if (!session) return;
+
+  try {
+    const res = await fetch(`/api/facebook/selectable-pages?session=${encodeURIComponent(session)}`);
+    const data = await res.json();
+    if (!res.ok || !Array.isArray(data)) {
+      alert(data.error || 'Could not load Facebook pages.');
+      window.history.replaceState({}, '', '/dashboard');
+      return;
+    }
+
+    const modal = document.getElementById('fbConnectModal');
+    const listEl = document.getElementById('fbPagesList');
+    if (!modal || !listEl) return;
+
+    listEl.innerHTML = data.length
+      ? data
+          .map(
+            (p) => `
+          <label style="display:flex;align-items:center;gap:10px;padding:8px;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:8px;cursor:pointer">
+            <input type="checkbox" class="fb-page-chk" value="${p.id}" checked />
+            ${p.picture_url ? `<img src="${p.picture_url}" style="width:32px;height:32px;border-radius:50%;object-fit:cover" />` : ''}
+            <span>${p.name || p.id}</span>
+          </label>`
+          )
+          .join('')
+      : '<p>No pages found for this account.</p>';
+
+    modal.style.display = 'flex';
+
+    const closeModal = () => {
+      modal.style.display = 'none';
+      window.history.replaceState({}, '', '/dashboard');
+    };
+
+    document.getElementById('closeFbModalBtn').onclick = closeModal;
+    document.getElementById('cancelFbModalBtn').onclick = closeModal;
+
+    document.getElementById('confirmConnectPagesBtn').onclick = async () => {
+      const pageIds = Array.from(document.querySelectorAll('.fb-page-chk:checked')).map((el) => el.value);
+      if (!pageIds.length) {
+        alert('At least one page select করুন।');
+        return;
+      }
+
+      const saveRes = await fetch('/api/facebook/connect-pages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session, page_ids: pageIds })
+      });
+      const saveData = await saveRes.json();
+      if (!saveRes.ok) {
+        alert(saveData.error || 'Page connect failed.');
+        return;
+      }
+
+      if (saveData.connected?.[0]?.page_id) {
+        activePageId = saveData.connected[0].page_id;
+      }
+      closeModal();
+      await loadPages();
+    };
+  } catch (err) {
+    console.error('handleOAuthRedirect error:', err);
+  }
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   switchTab('inbox');
 
@@ -351,5 +429,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   await loadMe();
+  await handleOAuthRedirect();
   await loadPages();
 });
