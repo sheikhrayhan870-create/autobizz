@@ -946,12 +946,12 @@ app.get('/auth/facebook', (req, res) => {
     'pages_read_engagement'
   ].join(',');
 
-  const authUrl =
-    '[https://www.facebook.com/v20.0/dialog/oauth](https://www.facebook.com/v20.0/dialog/oauth)' +
-    '?client_id=' + encodeURIComponent(process.env.META_APP_ID) +
-    '&redirect_uri=' + encodeURIComponent(process.env.META_REDIRECT_URI) +
-    '&state=' + encodeURIComponent(state) +
-    '&scope=' + encodeURIComponent(scopes);
+const authUrl =
+    'https://www.facebook.com/v20.0/dialog/oauth' +
+    `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
+    `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
+    `&state=${encodeURIComponent(state)}` +
+    `&scope=${encodeURIComponent(scopes)}`;
 
   res.redirect(authUrl);
 });
