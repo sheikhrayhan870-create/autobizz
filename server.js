@@ -935,7 +935,8 @@ app.get('/api/messages/:pageId', async (req, res) => {
 
 // --- Facebook OAuth Onboarding ---
 app.get('/auth/facebook', (req, res) => {
-  const ownerId = req.query.owner_id || '';
+  const cookies = parseCookies(req);
+  const ownerId = req.query.owner_id || cookies.autobizz_user || '';
   const state = crypto.randomBytes(16).toString('hex');
   pendingOAuthSessions.set(state, { ownerId, createdAt: Date.now() });
 
@@ -946,7 +947,7 @@ app.get('/auth/facebook', (req, res) => {
     'pages_read_engagement'
   ].join(',');
 
-const authUrl =
+  const authUrl =
     'https://www.facebook.com/v20.0/dialog/oauth' +
     `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
     `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
@@ -1013,6 +1014,8 @@ app.post('/api/facebook/connect-pages', async (req, res) => {
 
   const selected = (data.pages || []).filter((p) => (page_ids || []).includes(p.id));
   const saved = [];
+  const cookies = parseCookies(req);
+  const ownerId = data.ownerId || cookies.autobizz_user || null;
 
   try {
     for (const p of selected) {
@@ -1033,7 +1036,7 @@ app.post('/api/facebook/connect-pages', async (req, res) => {
                        owner_id = COALESCE(EXCLUDED.owner_id, connected_pages.owner_id),
                        is_active = true
          RETURNING page_id, page_name, page_picture_url, is_active`,
-        [String(p.id), p.name, picUrl, p.access_token, data.ownerId || null]
+        [String(p.id), p.name, picUrl, p.access_token, ownerId]
       );
       saved.push(r.rows[0]);
     }
