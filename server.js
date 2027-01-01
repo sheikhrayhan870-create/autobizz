@@ -343,7 +343,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
 // --- Helper: Fetch Facebook User Profile (Name & Avatar) ---
 async function fetchFacebookUserProfile(senderId, pageAccessToken) {
   try {
-    const r = await axios.get('[https://graph.facebook.com/v20.0/](https://graph.facebook.com/v20.0/)' + senderId, {
+    const r = await axios.get('https://graph.facebook.com/v20.0/' + senderId, {
       params: {
         fields: 'first_name,last_name,profile_pic',
         access_token: pageAccessToken
@@ -965,7 +965,7 @@ app.get('/auth/facebook/callback', async (req, res) => {
   pendingOAuthSessions.delete(state);
 
   try {
-    const tokenRes = await axios.get('[https://graph.facebook.com/v20.0/oauth/access_token](https://graph.facebook.com/v20.0/oauth/access_token)', {
+    const tokenRes = await axios.get('https://graph.facebook.com/v20.0/oauth/access_token', {
       params: {
         client_id: process.env.META_APP_ID,
         client_secret: process.env.META_APP_SECRET,
@@ -975,7 +975,7 @@ app.get('/auth/facebook/callback', async (req, res) => {
     });
 
     const userAccessToken = tokenRes.data.access_token;
-    const pagesRes = await axios.get('[https://graph.facebook.com/v20.0/me/accounts](https://graph.facebook.com/v20.0/me/accounts)', {
+    const pagesRes = await axios.get('https://graph.facebook.com/v20.0/me/accounts', {
       params: {
         access_token: userAccessToken,
         fields: 'id,name,access_token,picture.type(large){url}'
@@ -1017,7 +1017,7 @@ app.post('/api/facebook/connect-pages', async (req, res) => {
   try {
     for (const p of selected) {
       await axios.post(
-        '[https://graph.facebook.com/v20.0/](https://graph.facebook.com/v20.0/)' + p.id + '/subscribed_apps',
+        'https://graph.facebook.com/v20.0/' + p.id + '/subscribed_apps',
         null,
         { params: { subscribed_fields: 'messages,messaging_postbacks', access_token: p.access_token } }
       );
@@ -1048,7 +1048,7 @@ app.post('/api/facebook/connect-pages', async (req, res) => {
 
 async function callOpenRouterText(systemPrompt, userText) {
   const response = await axios.post(
-    '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
+    'https://openrouter.ai/api/v1/chat/completions',
     {
       model: process.env.OPENROUTER_TEXT_MODEL || 'openai/gpt-4o-mini',
       messages: [
@@ -1068,7 +1068,7 @@ async function callOpenRouterText(systemPrompt, userText) {
 
 async function callOpenRouterVision(systemPrompt, imageUrl, promptText) {
   const response = await axios.post(
-    '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
+    'https://openrouter.ai/api/v1/chat/completions',
     {
       model: process.env.OPENROUTER_VISION_MODEL || 'openai/gpt-4o-mini',
       messages: [
@@ -1094,7 +1094,7 @@ async function callOpenRouterVision(systemPrompt, imageUrl, promptText) {
 
 async function sendFacebookMessage(pageAccessToken, recipientId, text) {
   await axios.post(
-    '[https://graph.facebook.com/v20.0/me/messages?access_token=](https://graph.facebook.com/v20.0/me/messages?access_token=)' + encodeURIComponent(pageAccessToken),
+    'https://graph.facebook.com/v20.0/me/messages?access_token=' + encodeURIComponent(pageAccessToken),
     {
       recipient: { id: recipientId },
       message: { text }
