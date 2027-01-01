@@ -343,7 +343,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
 // --- Helper: Fetch Facebook User Profile (Name & Avatar) ---
 async function fetchFacebookUserProfile(senderId, pageAccessToken) {
   try {
-    const r = await axios.get(`[https://graph.facebook.com/v20.0/$](https://graph.facebook.com/v20.0/$){senderId}`, {
+    const r = await axios.get('[https://graph.facebook.com/v20.0/](https://graph.facebook.com/v20.0/)' + senderId, {
       params: {
         fields: 'first_name,last_name,profile_pic',
         access_token: pageAccessToken
@@ -948,17 +948,17 @@ app.get('/auth/facebook', (req, res) => {
 
   const authUrl =
     '[https://www.facebook.com/v20.0/dialog/oauth](https://www.facebook.com/v20.0/dialog/oauth)' +
-    `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
-    `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
-    `&state=${encodeURIComponent(state)}` +
-    `&scope=${encodeURIComponent(scopes)}`;
+    '?client_id=' + encodeURIComponent(process.env.META_APP_ID) +
+    '&redirect_uri=' + encodeURIComponent(process.env.META_REDIRECT_URI) +
+    '&state=' + encodeURIComponent(state) +
+    '&scope=' + encodeURIComponent(scopes);
 
   res.redirect(authUrl);
 });
 
 app.get('/auth/facebook/callback', async (req, res) => {
   const { code, state, error } = req.query;
-  if (error) return res.redirect(`/dashboard?fb_error=${encodeURIComponent(error)}`);
+  if (error) return res.redirect('/dashboard?fb_error=' + encodeURIComponent(error));
 
   const session = pendingOAuthSessions.get(state);
   if (!session) return res.redirect('/dashboard?fb_error=invalid_state');
@@ -989,7 +989,7 @@ app.get('/auth/facebook/callback', async (req, res) => {
       createdAt: Date.now()
     });
 
-    res.redirect(`/dashboard?connect_session=${encodeURIComponent(selectKey)}`);
+    res.redirect('/dashboard?connect_session=' + encodeURIComponent(selectKey));
   } catch (err) {
     console.error('FB OAuth Error:', err.response?.data || err.message);
     res.redirect('/dashboard?fb_error=oauth_failed');
@@ -1017,7 +1017,7 @@ app.post('/api/facebook/connect-pages', async (req, res) => {
   try {
     for (const p of selected) {
       await axios.post(
-        `[https://graph.facebook.com/v20.0/$](https://graph.facebook.com/v20.0/$){p.id}/subscribed_apps`,
+        '[https://graph.facebook.com/v20.0/](https://graph.facebook.com/v20.0/)' + p.id + '/subscribed_apps',
         null,
         { params: { subscribed_fields: 'messages,messaging_postbacks', access_token: p.access_token } }
       );
@@ -1094,7 +1094,7 @@ async function callOpenRouterVision(systemPrompt, imageUrl, promptText) {
 
 async function sendFacebookMessage(pageAccessToken, recipientId, text) {
   await axios.post(
-    `[https://graph.facebook.com/v20.0/me/messages?access_token=$](https://graph.facebook.com/v20.0/me/messages?access_token=$){encodeURIComponent(pageAccessToken)}`,
+    '[https://graph.facebook.com/v20.0/me/messages?access_token=](https://graph.facebook.com/v20.0/me/messages?access_token=)' + encodeURIComponent(pageAccessToken),
     {
       recipient: { id: recipientId },
       message: { text }
