@@ -19,6 +19,17 @@
     .courier-meta { font-size: 12px; color: #475569; margin-bottom: 6px; }
     .action-row { display: flex; gap: 6px; flex-wrap: wrap; }
     .status-msg { margin-top: 10px; font-size: 13px; color: #0f766e; }
+
+    /* Smart Catalog & Stock Sync UI */
+    .product-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 14px; padding: 14px; border: 1px solid #e2e8f0; border-radius: 10px; background: #f8fafc; }
+    .product-card { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px; border: 1px solid #e2e8f0; border-radius: 10px; margin-bottom: 10px; background: #fff; flex-wrap: wrap; }
+    .product-left { display: flex; align-items: center; gap: 12px; min-width: 240px; flex: 1; }
+    .product-thumb { width: 48px; height: 48px; border-radius: 8px; object-fit: cover; border: 1px solid #e2e8f0; background: #f1f5f9; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; margin-left: 6px; }
+    .pill-sku { background: #e2e8f0; color: #334155; }
+    .pill-ok { background: #dcfce7; color: #166534; }
+    .pill-low { background: #fef3c7; color: #92400e; }
+    .pill-out { background: #fee2e2; color: #991b1b; }
   </style>
 </head>
 <body>
@@ -116,7 +127,7 @@
       </section>
 
       <section id="tab-products" class="tab-panel card-panel">
-        <h2>Products</h2>
+        <h2>Products & Stock</h2>
         <div id="productsWrap"></div>
       </section>
 
