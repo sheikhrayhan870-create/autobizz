@@ -65,7 +65,86 @@ const pool = new Pool({
 });
 
 const CONVERSATION_CREDIT_COST = Number(process.env.CONVERSATION_CREDIT_COST || 1);
-const pendingOAuthSessions = new Map();
+const pendingOAuthSessions = new Map(); // kept only as fallback reference; DB helpers used below
+
+async function saveOAuthSession(key, type, ownerId, payload, ttlMs = 15 * 60 * 1000) {
+  const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+  await pool.query(
+    `INSERT INTO oauth_sessions (session_key, session_type, owner_id, payload, expires_at)
+     VALUES ($1, $2, $3, $4::jsonb, $5)
+     ON CONFLICT (session_key)
+     DO UPDATE SET payload = EXCLUDED.payload, expires_at = EXCLUDED.expires_at`,
+    [key, type, ownerId || null, JSON.stringify(payload), expiresAt]
+  );
+}
+
+async function consumeOAuthSession(key, expectedType) {
+  if (!key) return null;
+  const r = await pool.query(
+    `DELETE FROM oauth_sessions
+     WHERE session_key = $1
+       AND session_type = $2
+       AND expires_at > now()
+     RETURNING owner_id, payload`,
+    [key, expectedType]
+  );
+  return r.rows[0] || null;
+}
+
+async function peekOAuthSession(key, expectedType) {
+  if (!key) return null;
+  const r = await pool.query(
+    `SELECT owner_id, payload FROM oauth_sessions
+     WHERE session_key = $1
+       AND session_type = $2
+       AND expires_at > now()
+     LIMIT 1`,
+    [key, expectedType]
+  );
+  return r.rows[0] || null;
+}
+
+async function requireAuth(req, res, next) {
+  const cookies = parseCookies(req);
+  const userId = cookies.autobizz_user;
+  if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+
+  try {
+    const r = await pool.query(
+      'SELECT id, role, is_active FROM users WHERE id = $1 LIMIT 1',
+      [userId]
+    );
+    const user = r.rows[0];
+    if (!user || user.is_active === false) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+    req.user = user;
+    next();
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+function requireAdmin(req, res, next) {
+  if (!['admin', 'super_admin'].includes(req.user?.role)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  next();
+}
+
+function isAdminUser(user) {
+  return ['admin', 'super_admin'].includes(user?.role);
+}
+
+async function getAuthorizedPage(pageId, user) {
+  const r = await pool.query('SELECT * FROM connected_pages WHERE page_id = $1 LIMIT 1', [pageId]);
+  const page = r.rows[0];
+  if (!page) return { status: 404, error: 'Page not found', page: null };
+  if (!isAdminUser(user) && String(page.owner_id || '') !== String(user.id)) {
+    return { status: 403, error: 'Forbidden', page: null };
+  }
+  return { status: 200, error: null, page };
+}
 
 function getConversationKey(pageId, senderId) {
   const day = new Date().toISOString().slice(0, 10); // 24h UTC window key
@@ -559,7 +638,7 @@ async function chargeConversationCreditIfNeeded(page, senderId) {
 }
 
 // --- Dashboard APIs ---
-app.get('/api/pages', async (req, res) => {
+app.get('/api/pages', requireAuth, async (req, res) => {
   try {
     const cookies = parseCookies(req);
     const userId = cookies.autobizz_user;
@@ -593,7 +672,7 @@ app.get('/api/pages', async (req, res) => {
   }
 });
 
-app.put('/api/pages/:pageId/settings', async (req, res) => {
+app.put('/api/pages/:pageId/settings', requireAuth, async (req, res) => {
   const {
     page_name,
     system_prompt,
@@ -604,6 +683,9 @@ app.put('/api/pages/:pageId/settings', async (req, res) => {
     reply_delay_seconds
   } = req.body;
   try {
+    const authCheck = await getAuthorizedPage(req.params.pageId, req.user);
+    if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
+
     const r = await pool.query(
       `UPDATE connected_pages
        SET page_name = COALESCE($2, page_name),
@@ -632,7 +714,7 @@ app.put('/api/pages/:pageId/settings', async (req, res) => {
   }
 });
 
-app.get('/api/dashboard/overview', async (req, res) => {
+app.get('/api/dashboard/overview', requireAuth, async (req, res) => {
   const pageId = req.query.page_id;
   try {
     const params = pageId ? [pageId] : [];
@@ -703,10 +785,12 @@ app.get('/api/dashboard/overview', async (req, res) => {
   }
 });
 
-app.get('/api/inbox', async (req, res) => {
+app.get('/api/inbox', requireAuth, async (req, res) => {
   const pageId = req.query.page_id;
   if (!pageId) return res.status(400).json({ error: 'page_id required' });
   try {
+    const authCheck = await getAuthorizedPage(pageId, req.user);
+    if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
     const threads = await pool.query(
       `SELECT DISTINCT ON (m.sender_id)
          m.sender_id,
@@ -741,9 +825,11 @@ app.get('/api/inbox', async (req, res) => {
   }
 });
 
-app.post('/api/inbox/toggle-ai', async (req, res) => {
+app.post('/api/inbox/toggle-ai', requireAuth, async (req, res) => {
   const { page_id, sender_id, pause_minutes = 60, enable_ai = false } = req.body;
   try {
+    const authCheck = await getAuthorizedPage(page_id, req.user);
+    if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
     const pausedUntil = enable_ai ? null : new Date(Date.now() + Number(pause_minutes) * 60000).toISOString();
     const r = await pool.query(
       `INSERT INTO conversations (page_id, sender_id, human_paused_until, last_message_at)
@@ -759,15 +845,12 @@ app.post('/api/inbox/toggle-ai', async (req, res) => {
   }
 });
 
-app.post('/api/inbox/reply', async (req, res) => {
+app.post('/api/inbox/reply', requireAuth, async (req, res) => {
   const { page_id, sender_id, text } = req.body;
   try {
-    const pRes = await pool.query(
-      'SELECT page_access_token, auto_pause_on_human, auto_pause_minutes FROM connected_pages WHERE page_id = $1',
-      [page_id]
-    );
-    if (!pRes.rows.length) return res.status(404).json({ error: 'Page not found' });
-    const page = pRes.rows[0];
+    const authCheck = await getAuthorizedPage(page_id, req.user);
+    if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
+    const page = authCheck.page;
 
     await sendFacebookMessage(page.page_access_token, sender_id, text);
 
@@ -791,12 +874,18 @@ app.post('/api/inbox/reply', async (req, res) => {
 
     res.json({ ok: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    const fbErr = err.response?.data?.error || null;
+    console.error('Inbox reply FB error:', fbErr || err.message);
+    res.status(err.response?.status || 500).json({
+      error: fbErr?.message || err.message,
+      fb_code: fbErr?.code || null,
+      fb_subcode: fbErr?.error_subcode || null
+    });
   }
 });
 
 // --- Orders CRUD ---
-app.get('/api/orders', async (req, res) => {
+app.get('/api/orders', requireAuth, async (req, res) => {
   const pageId = req.query.page_id;
   try {
     const r = pageId
@@ -808,7 +897,7 @@ app.get('/api/orders', async (req, res) => {
   }
 });
 
-app.post('/api/orders', async (req, res) => {
+app.post('/api/orders', requireAuth, async (req, res) => {
   const { page_id, sender_id, customer_name, phone, address, product_name, quantity, amount, note } = req.body;
   try {
     const r = await pool.query(
@@ -822,7 +911,7 @@ app.post('/api/orders', async (req, res) => {
   }
 });
 
-app.patch('/api/orders/:id/status', async (req, res) => {
+app.patch('/api/orders/:id/status', requireAuth, async (req, res) => {
   try {
     const r = await pool.query(
       'UPDATE orders SET status = $2 WHERE id = $1 RETURNING *',
@@ -834,7 +923,7 @@ app.patch('/api/orders/:id/status', async (req, res) => {
   }
 });
 
-app.post('/api/orders/:id/cancel', async (req, res) => {
+app.post('/api/orders/:id/cancel', requireAuth, async (req, res) => {
   try {
     const r = await pool.query(
       `UPDATE orders SET is_cancelled = true, status = 'Cancelled' WHERE id = $1 RETURNING *`,
@@ -847,7 +936,7 @@ app.post('/api/orders/:id/cancel', async (req, res) => {
 });
 
 // --- Products ---
-app.get('/api/products', async (req, res) => {
+app.get('/api/products', requireAuth, async (req, res) => {
   try {
     const r = req.query.page_id
       ? await pool.query('SELECT * FROM products WHERE page_id = $1 ORDER BY id DESC', [req.query.page_id])
@@ -858,7 +947,7 @@ app.get('/api/products', async (req, res) => {
   }
 });
 
-app.post('/api/products', async (req, res) => {
+app.post('/api/products', requireAuth, async (req, res) => {
   const { page_id, name, price, description } = req.body;
   try {
     const result = await pool.query(
@@ -871,7 +960,7 @@ app.post('/api/products', async (req, res) => {
   }
 });
 
-app.delete('/api/products/:id', async (req, res) => {
+app.delete('/api/products/:id', requireAuth, async (req, res) => {
   try {
     await pool.query('DELETE FROM products WHERE id = $1', [req.params.id]);
     res.json({ ok: true });
@@ -881,7 +970,7 @@ app.delete('/api/products/:id', async (req, res) => {
 });
 
 // --- Super Admin APIs ---
-app.get('/api/admin/users', async (req, res) => {
+app.get('/api/admin/users', requireAuth, requireAdmin, async (req, res) => {
   try {
     const r = await pool.query('SELECT * FROM users ORDER BY created_at DESC');
     res.json(r.rows);
@@ -890,7 +979,7 @@ app.get('/api/admin/users', async (req, res) => {
   }
 });
 
-app.post('/api/admin/credits', async (req, res) => {
+app.post('/api/admin/credits', requireAuth, requireAdmin, async (req, res) => {
   const { user_id, amount_cr, description } = req.body;
   try {
     const amt = Number(amount_cr);
@@ -909,7 +998,7 @@ app.post('/api/admin/credits', async (req, res) => {
   }
 });
 
-app.patch('/api/admin/users/:id/status', async (req, res) => {
+app.patch('/api/admin/users/:id/status', requireAuth, requireAdmin, async (req, res) => {
   try {
     const r = await pool.query(
       'UPDATE users SET is_active = $2 WHERE id = $1 RETURNING *',
@@ -921,8 +1010,10 @@ app.patch('/api/admin/users/:id/status', async (req, res) => {
   }
 });
 
-app.get('/api/messages/:pageId', async (req, res) => {
+app.get('/api/messages/:pageId', requireAuth, async (req, res) => {
   try {
+    const authCheck = await getAuthorizedPage(req.params.pageId, req.user);
+    if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
     const result = await pool.query(
       'SELECT * FROM messages WHERE page_id = $1 ORDER BY created_at DESC LIMIT 50',
       [req.params.pageId]
@@ -934,11 +1025,11 @@ app.get('/api/messages/:pageId', async (req, res) => {
 });
 
 // --- Facebook OAuth Onboarding ---
-app.get('/auth/facebook', (req, res) => {
+app.get('/auth/facebook', async (req, res) => {
   const cookies = parseCookies(req);
   const ownerId = req.query.owner_id || cookies.autobizz_user || '';
   const state = crypto.randomBytes(16).toString('hex');
-  pendingOAuthSessions.set(state, { ownerId, createdAt: Date.now() });
+  await saveOAuthSession(state, 'oauth_state', ownerId, {});
 
   const scopes = [
     'pages_show_list',
@@ -967,9 +1058,8 @@ app.get('/auth/facebook/callback', async (req, res) => {
   const { code, state, error } = req.query;
   if (error) return res.redirect('/dashboard?fb_error=' + encodeURIComponent(error));
 
-  const session = pendingOAuthSessions.get(state);
+  const session = await consumeOAuthSession(state, 'oauth_state');
   if (!session) return res.redirect('/dashboard?fb_error=invalid_state');
-  pendingOAuthSessions.delete(state);
 
   try {
     const tokenRes = await axios.get('https://graph.facebook.com/v20.0/oauth/access_token', {
@@ -1008,11 +1098,7 @@ app.get('/auth/facebook/callback', async (req, res) => {
     }
 
     const selectKey = crypto.randomBytes(16).toString('hex');
-    pendingOAuthSessions.set(selectKey, {
-      ownerId: session.ownerId,
-      pages: fbPages,
-      createdAt: Date.now()
-    });
+    await saveOAuthSession(selectKey, 'selectable_pages', session.owner_id, { pages: fbPages });
 
     res.redirect('/dashboard?connect_session=' + encodeURIComponent(selectKey));
   } catch (err) {
@@ -1021,10 +1107,11 @@ app.get('/auth/facebook/callback', async (req, res) => {
   }
 });
 
-app.get('/api/facebook/selectable-pages', (req, res) => {
-  const data = pendingOAuthSessions.get(req.query.session);
-  if (!data) return res.status(404).json({ error: 'Session expired' });
-  res.json(data.pages.map((p) => ({
+app.get('/api/facebook/selectable-pages', async (req, res) => {
+  const row = await peekOAuthSession(req.query.session, 'selectable_pages');
+  if (!row) return res.status(404).json({ error: 'Session expired' });
+  const pages = Array.isArray(row.payload?.pages) ? row.payload.pages : [];
+  res.json(pages.map((p) => ({
     id: p.id,
     name: p.name,
     picture_url: p.picture?.data?.url || null
@@ -1033,13 +1120,14 @@ app.get('/api/facebook/selectable-pages', (req, res) => {
 
 app.post('/api/facebook/connect-pages', async (req, res) => {
   const { session, page_ids } = req.body;
-  const data = pendingOAuthSessions.get(session);
-  if (!data) return res.status(400).json({ error: 'Session expired' });
+  const row = await peekOAuthSession(session, 'selectable_pages');
+  if (!row) return res.status(400).json({ error: 'Session expired' });
 
-  const selected = (data.pages || []).filter((p) => (page_ids || []).includes(p.id));
+  const pages = Array.isArray(row.payload?.pages) ? row.payload.pages : [];
+  const selected = pages.filter((p) => (page_ids || []).includes(p.id));
   const saved = [];
   const cookies = parseCookies(req);
-  const ownerId = data.ownerId || cookies.autobizz_user || null;
+  const ownerId = row.owner_id || cookies.autobizz_user || null;
 
   try {
     for (const p of selected) {
@@ -1065,7 +1153,7 @@ app.post('/api/facebook/connect-pages', async (req, res) => {
       saved.push(r.rows[0]);
     }
 
-    pendingOAuthSessions.delete(session);
+    await consumeOAuthSession(session, 'selectable_pages');
     res.json({ ok: true, connected: saved });
   } catch (err) {
     console.error('FB Connect Error:', err.response?.data || err.message);
