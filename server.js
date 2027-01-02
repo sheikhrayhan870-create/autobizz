@@ -65,7 +65,6 @@ const pool = new Pool({
 });
 
 const CONVERSATION_CREDIT_COST = Number(process.env.CONVERSATION_CREDIT_COST || 1);
-const pendingOAuthSessions = new Map(); // kept only as fallback reference; DB helpers used below
 
 async function saveOAuthSession(key, type, ownerId, payload, ttlMs = 15 * 60 * 1000) {
   const expiresAt = new Date(Date.now() + ttlMs).toISOString();
@@ -461,8 +460,8 @@ app.post('/webhooks/meta', async (req, res) => {
 
     for (const entry of body.entry || []) {
       const pageId = String(entry.id);
-      const webhookEvent = entry.messaging && entry.messaging[0];
-      if (!webhookEvent || !webhookEvent.message || webhookEvent.message.is_echo) continue;
+      for (const webhookEvent of entry.messaging || []) {
+        if (!webhookEvent || !webhookEvent.message || webhookEvent.message.is_echo) continue;
 
       const senderId = String(webhookEvent.sender.id);
       const messageId = webhookEvent.message.mid;
@@ -619,6 +618,7 @@ app.post('/webhooks/meta', async (req, res) => {
         );
 
         await chargeConversationCreditIfNeeded(page, senderId);
+      }
       }
     }
   } catch (err) {
@@ -956,9 +956,21 @@ app.post('/api/inbox/reply', requireAuth, async (req, res) => {
 app.get('/api/orders', requireAuth, async (req, res) => {
   const pageId = req.query.page_id;
   try {
-    const r = pageId
-      ? await pool.query('SELECT * FROM orders WHERE page_id = $1 ORDER BY id DESC', [pageId])
-      : await pool.query('SELECT * FROM orders ORDER BY id DESC');
+    if (pageId) {
+      const authCheck = await getAuthorizedPage(pageId, req.user);
+      if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
+      const r = await pool.query('SELECT * FROM orders WHERE page_id = $1 ORDER BY id DESC', [pageId]);
+      return res.json(r.rows);
+    }
+    const r = isAdminUser(req.user)
+      ? await pool.query('SELECT * FROM orders ORDER BY id DESC')
+      : await pool.query(
+          `SELECT o.* FROM orders o
+           JOIN connected_pages p ON p.page_id = o.page_id
+           WHERE p.owner_id = $1
+           ORDER BY o.id DESC`,
+          [req.user.id]
+        );
     res.json(r.rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -966,12 +978,16 @@ app.get('/api/orders', requireAuth, async (req, res) => {
 });
 
 app.post('/api/orders', requireAuth, async (req, res) => {
-  const { page_id, sender_id, customer_name, phone, address, product_name, quantity, amount, note } = req.body;
+  const { page_id, sender_id, customer_name, phone, address, product_name, quantity, amount, note, status } = req.body;
   try {
+    const authCheck = await getAuthorizedPage(page_id, req.user);
+    if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
+
+    const initialStatus = status || 'Pending Confirm';
     const r = await pool.query(
       `INSERT INTO orders (page_id, sender_id, customer_name, phone, address, product_name, quantity, amount, note, status, is_cancelled)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'Pending Confirm',false) RETURNING *`,
-      [page_id, sender_id || null, customer_name, phone, address, product_name, quantity || 1, amount || 0, note || '']
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,false) RETURNING *`,
+      [page_id, sender_id || null, customer_name, phone, address, product_name, quantity || 1, amount || 0, note || '', initialStatus]
     );
     res.json(r.rows[0]);
   } catch (err) {
@@ -981,11 +997,64 @@ app.post('/api/orders', requireAuth, async (req, res) => {
 
 app.patch('/api/orders/:id/status', requireAuth, async (req, res) => {
   try {
+    const oRes = await pool.query('SELECT * FROM orders WHERE id = $1 LIMIT 1', [req.params.id]);
+    const order = oRes.rows[0];
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+
+    const authCheck = await getAuthorizedPage(order.page_id, req.user);
+    if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
+
+    const nextStatus = String(req.body.status || '').trim();
+    const isCancelled = nextStatus === 'Cancelled';
+
     const r = await pool.query(
-      'UPDATE orders SET status = $2 WHERE id = $1 RETURNING *',
-      [req.params.id, req.body.status]
+      'UPDATE orders SET status = $2, is_cancelled = $3 WHERE id = $1 RETURNING *',
+      [req.params.id, nextStatus, isCancelled]
     );
-    res.json(r.rows[0]);
+    const updatedOrder = r.rows[0];
+
+    if (nextStatus === 'Confirmed' && !updatedOrder.is_cancelled && !updatedOrder.courier_tracking_code) {
+      const page = authCheck.page;
+      if (!page.courier_api_key || !page.courier_secret_key) {
+        return res.json({
+          ...updatedOrder,
+          booked: false,
+          booking_message: 'Confirmed, but Steadfast credentials are not connected.'
+        });
+      }
+
+      const parcel = await createSteadfastParcel(page, updatedOrder.id, updatedOrder);
+      if (!parcel.ok) {
+        const failed = await pool.query(
+          `UPDATE orders SET courier_status = 'Booking Failed' WHERE id = $1 RETURNING *`,
+          [updatedOrder.id]
+        );
+        return res.status(400).json({
+          error: parcel.error || 'Steadfast booking failed',
+          order: failed.rows[0]
+        });
+      }
+
+      const booked = await pool.query(
+        `UPDATE orders
+         SET courier_provider = 'steadfast',
+             courier_consignment_id = $2,
+             courier_tracking_code = $3,
+             courier_status = $4,
+             status = 'Booked'
+         WHERE id = $1
+         RETURNING *`,
+        [updatedOrder.id, parcel.consignment_id, parcel.tracking_code, parcel.status]
+      );
+
+      return res.json({
+        ...booked.rows[0],
+        booked: true,
+        parcel
+      });
+    }
+
+    res.json(updatedOrder);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1135,9 +1204,21 @@ app.post('/api/orders/:id/confirm-and-book', requireAuth, async (req, res) => {
 // --- Products ---
 app.get('/api/products', requireAuth, async (req, res) => {
   try {
-    const r = req.query.page_id
-      ? await pool.query('SELECT * FROM products WHERE page_id = $1 ORDER BY id DESC', [req.query.page_id])
-      : await pool.query('SELECT * FROM products ORDER BY id DESC');
+    if (req.query.page_id) {
+      const authCheck = await getAuthorizedPage(req.query.page_id, req.user);
+      if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
+      const r = await pool.query('SELECT * FROM products WHERE page_id = $1 ORDER BY id DESC', [req.query.page_id]);
+      return res.json(r.rows);
+    }
+    const r = isAdminUser(req.user)
+      ? await pool.query('SELECT * FROM products ORDER BY id DESC')
+      : await pool.query(
+          `SELECT pr.* FROM products pr
+           JOIN connected_pages p ON p.page_id = pr.page_id
+           WHERE p.owner_id = $1
+           ORDER BY pr.id DESC`,
+          [req.user.id]
+        );
     res.json(r.rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1147,6 +1228,9 @@ app.get('/api/products', requireAuth, async (req, res) => {
 app.post('/api/products', requireAuth, async (req, res) => {
   const { page_id, name, price, description } = req.body;
   try {
+    const authCheck = await getAuthorizedPage(page_id, req.user);
+    if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
+
     const result = await pool.query(
       'INSERT INTO products (page_id, name, price, description) VALUES ($1, $2, $3, $4) RETURNING *',
       [page_id, name, price, description]
@@ -1159,6 +1243,12 @@ app.post('/api/products', requireAuth, async (req, res) => {
 
 app.delete('/api/products/:id', requireAuth, async (req, res) => {
   try {
+    const prRes = await pool.query('SELECT page_id FROM products WHERE id = $1 LIMIT 1', [req.params.id]);
+    if (!prRes.rows.length) return res.status(404).json({ error: 'Product not found' });
+
+    const authCheck = await getAuthorizedPage(prRes.rows[0].page_id, req.user);
+    if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
+
     await pool.query('DELETE FROM products WHERE id = $1', [req.params.id]);
     res.json({ ok: true });
   } catch (err) {
@@ -1304,7 +1394,7 @@ app.get('/auth/facebook/callback', async (req, res) => {
   }
 });
 
-app.get('/api/facebook/selectable-pages', async (req, res) => {
+app.get('/api/facebook/selectable-pages', requireAuth, async (req, res) => {
   const row = await peekOAuthSession(req.query.session, 'selectable_pages');
   if (!row) return res.status(404).json({ error: 'Session expired' });
   const pages = Array.isArray(row.payload?.pages) ? row.payload.pages : [];
@@ -1315,7 +1405,7 @@ app.get('/api/facebook/selectable-pages', async (req, res) => {
   })));
 });
 
-app.post('/api/facebook/connect-pages', async (req, res) => {
+app.post('/api/facebook/connect-pages', requireAuth, async (req, res) => {
   const { session, page_ids } = req.body;
   const row = await peekOAuthSession(session, 'selectable_pages');
   if (!row) return res.status(400).json({ error: 'Session expired' });
@@ -1429,9 +1519,10 @@ async function callOpenRouterWithTools(systemPrompt, userText, history = []) {
     },
     {
       headers: {
-        Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+        Authorization: `Bearer ${(process.env.OPENROUTER_API_KEY || '').trim()}`,
         'Content-Type': 'application/json'
-      }
+      },
+      timeout: 30000
     }
   );
 
@@ -1472,9 +1563,10 @@ async function callOpenRouterText(systemPrompt, userText) {
     },
     {
       headers: {
-        Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+        Authorization: `Bearer ${(process.env.OPENROUTER_API_KEY || '').trim()}`,
         'Content-Type': 'application/json'
-      }
+      },
+      timeout: 30000
     }
   );
   return response.data.choices[0].message.content;
@@ -1498,9 +1590,10 @@ async function callOpenRouterVision(systemPrompt, imageUrl, promptText) {
     },
     {
       headers: {
-        Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+        Authorization: `Bearer ${(process.env.OPENROUTER_API_KEY || '').trim()}`,
         'Content-Type': 'application/json'
-      }
+      },
+      timeout: 30000
     }
   );
   return response.data.choices[0].message.content;
