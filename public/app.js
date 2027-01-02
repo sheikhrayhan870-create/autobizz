@@ -273,6 +273,22 @@ async function handleCancelOrder(orderId) {
   }
 }
 
+async function handleStatusChange(orderId, newStatus) {
+  try {
+    const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: newStatus })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Status update failed');
+    await loadOrders();
+  } catch (err) {
+    alert(err.message);
+    await loadOrders();
+  }
+}
+
 async function loadOrders() {
   const q = activePageId ? `?page_id=${encodeURIComponent(activePageId)}` : '';
   const res = await fetch(`/api/orders${q}`);
@@ -282,6 +298,8 @@ async function loadOrders() {
     wrap.innerHTML = '<p>No orders yet.</p>';
     return;
   }
+
+  const statuses = ['Pending', 'Confirmed', 'Holding', 'Shipped', 'Delivered', 'Returned', 'Cancelled'];
 
   wrap.innerHTML = `
     <table class="orders-table">
@@ -315,6 +333,11 @@ async function loadOrders() {
               ? 'Booking Failed'
               : 'Not booked';
 
+          const currentStatus = statuses.includes(o.status) ? o.status : (o.status === 'Pending Confirm' ? 'Pending' : 'Pending');
+          const statusOptions = statuses
+            .map((s) => `<option value="${s}" ${currentStatus === s ? 'selected' : ''}>${s}</option>`)
+            .join('');
+
           return `
             <tr>
               <td>
@@ -342,7 +365,11 @@ async function loadOrders() {
               <td>${o.phone || ''}</td>
               <td>${o.product_name || ''}</td>
               <td>৳${o.amount || 0}</td>
-              <td>${o.status || 'Pending Confirm'}</td>
+              <td>
+                <select class="status-select" onchange="handleStatusChange(${o.id}, this.value)">
+                  ${statusOptions}
+                </select>
+              </td>
               <td><div class="courier-meta">${courierText}</div></td>
             </tr>
           `;
@@ -630,6 +657,58 @@ document.addEventListener('DOMContentLoaded', async () => {
     input.value = '';
     await selectThread(activeSenderId);
   });
+
+
+  const newOrderModal = document.getElementById('newOrderModal');
+  const openNewOrderBtn = document.getElementById('openNewOrderBtn');
+  const closeNewOrderBtn = document.getElementById('closeNewOrderBtn');
+  const cancelNewOrderBtn = document.getElementById('cancelNewOrderBtn');
+  const newOrderForm = document.getElementById('newOrderForm');
+
+  if (openNewOrderBtn && newOrderModal) {
+    openNewOrderBtn.addEventListener('click', () => {
+      newOrderForm?.reset();
+      newOrderModal.style.display = 'flex';
+    });
+  }
+  const hideNewOrderModal = () => {
+    if (newOrderModal) newOrderModal.style.display = 'none';
+  };
+  if (closeNewOrderBtn) closeNewOrderBtn.addEventListener('click', hideNewOrderModal);
+  if (cancelNewOrderBtn) cancelNewOrderBtn.addEventListener('click', hideNewOrderModal);
+
+  if (newOrderForm) {
+    newOrderForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!activePageId) {
+        alert('Connect/select a page first.');
+        return;
+      }
+      const payload = {
+        page_id: activePageId,
+        customer_name: document.getElementById('orderCustomerName').value.trim(),
+        phone: document.getElementById('orderPhone').value.trim(),
+        address: document.getElementById('orderAddress').value.trim(),
+        product_name: document.getElementById('orderProduct').value.trim(),
+        quantity: Number(document.getElementById('orderQty').value || 1),
+        amount: Number(document.getElementById('orderAmount').value || 0),
+        note: document.getElementById('orderNote').value.trim(),
+        status: document.getElementById('orderStatusSelect').value
+      };
+      const res = await fetch('/api/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || 'Failed to create order');
+        return;
+      }
+      hideNewOrderModal();
+      await loadOrders();
+    });
+  }
 
   await loadMe();
   await handleOAuthRedirect();
