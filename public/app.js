@@ -239,28 +239,34 @@ async function toggleAi(enableAi) {
   await loadInbox();
 }
 
-async function handleFraudCheck(orderId) {
+async function handleConfirmAndBook(orderId) {
   try {
-    const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/fraud-check`, {
+    const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/confirm-and-book`, {
       method: 'POST'
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Fraud check failed');
-    alert(`Order #${orderId} fraud risk: ${data.order?.fraud_risk_score ?? 'N/A'}%`);
+    if (!res.ok) throw new Error(data.error || 'Confirm & Book failed');
+
+    if (data.booked) {
+      alert(`Confirmed & Booked! Tracking: ${data.order?.courier_tracking_code || 'Pending'}`);
+    } else {
+      alert(data.message || `Order #${orderId} confirmed.`);
+    }
     await loadOrders();
   } catch (err) {
     alert(err.message);
+    await loadOrders();
   }
 }
 
-async function handleBookCourier(orderId) {
+async function handleCancelOrder(orderId) {
+  if (!confirm(`অর্ডার #${orderId} ক্যান্সেল করতে চান?`)) return;
   try {
-    const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/book-courier`, {
+    const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/cancel`, {
       method: 'POST'
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Courier booking failed');
-    alert(`Booked! Tracking: ${data.order?.courier_tracking_code || 'Pending'}`);
+    if (!res.ok) throw new Error(data.error || 'Cancel failed');
     await loadOrders();
   } catch (err) {
     alert(err.message);
@@ -276,51 +282,68 @@ async function loadOrders() {
     wrap.innerHTML = '<p>No orders yet.</p>';
     return;
   }
+
   wrap.innerHTML = `
     <table class="orders-table">
       <thead>
         <tr>
+          <th>Actions</th>
           <th>ID</th>
           <th>Customer</th>
           <th>Phone</th>
           <th>Product</th>
           <th>Amount</th>
           <th>Status</th>
-          <th>Courier & Fraud</th>
+          <th>Courier</th>
         </tr>
       </thead>
       <tbody>
         ${rows.map((o) => {
-          const riskText =
-            o.fraud_risk_score !== null && o.fraud_risk_score !== undefined
-              ? `Risk: ${o.fraud_risk_score}%`
-              : 'Risk: N/A';
-          const trackingText = o.courier_tracking_code
+          const isCancelled = Boolean(o.is_cancelled) || o.status === 'Cancelled';
+          const isBooked = Boolean(o.courier_tracking_code) || o.status === 'Booked';
+          const isConfirmed = o.status === 'Confirmed';
+
+          const actionLabel = isBooked
+            ? 'Booked'
+            : isConfirmed
+              ? 'Retry Book'
+              : 'Confirm & Book';
+
+          const courierText = isBooked
             ? `${o.courier_provider || 'steadfast'}: ${o.courier_tracking_code} (${o.courier_status || 'booked'})`
-            : 'Not booked';
+            : o.courier_status === 'Booking Failed'
+              ? 'Booking Failed'
+              : 'Not booked';
 
           return `
             <tr>
+              <td>
+                <div class="action-row">
+                  <button
+                    type="button"
+                    class="btn-sm"
+                    ${isCancelled || isBooked ? 'disabled' : ''}
+                    onclick="handleConfirmAndBook(${o.id})"
+                  >
+                    ${actionLabel}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-sm"
+                    ${isCancelled || isBooked ? 'disabled' : ''}
+                    onclick="handleCancelOrder(${o.id})"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </td>
               <td>#${o.id}</td>
               <td>${o.customer_name || ''}</td>
               <td>${o.phone || ''}</td>
               <td>${o.product_name || ''}</td>
               <td>৳${o.amount || 0}</td>
-              <td>${o.status || 'New'}</td>
-              <td>
-                <div class="courier-meta">${riskText} · ${trackingText}</div>
-                <div class="action-row">
-                  <button type="button" class="btn-sm" onclick="handleFraudCheck(${o.id})">Fraud Check</button>
-                  <button
-                    type="button"
-                    class="btn-sm"
-                    ${o.is_cancelled || o.courier_tracking_code ? 'disabled' : ''}
-                    onclick="handleBookCourier(${o.id})"
-                  >
-                    ${o.courier_tracking_code ? 'Booked' : 'Book Steadfast'}
-                  </button>
-                </div>
-              </td>
+              <td>${o.status || 'Pending Confirm'}</td>
+              <td><div class="courier-meta">${courierText}</div></td>
             </tr>
           `;
         }).join('')}
@@ -379,10 +402,6 @@ function renderSettings() {
         <label for="courierSecretKey">Steadfast Secret Key</label>
         <input id="courierSecretKey" type="password" value="${page.courier_secret_key || ''}" placeholder="Steadfast Secret Key" autocomplete="off" />
       </div>
-      <div class="field-group">
-        <label for="bdcourierApiKey">BDcourier API Key</label>
-        <input id="bdcourierApiKey" type="password" value="${page.bdcourier_api_key || ''}" placeholder="BDcourier Bearer API Key" autocomplete="off" />
-      </div>
     </div>
 
     <label style="display:flex;align-items:center;gap:8px;margin:12px 0 16px;font-size:14px">
@@ -401,7 +420,6 @@ function renderSettings() {
       courier_provider: document.getElementById('courierProvider').value,
       courier_api_key: document.getElementById('courierApiKey').value.trim(),
       courier_secret_key: document.getElementById('courierSecretKey').value.trim(),
-      bdcourier_api_key: document.getElementById('bdcourierApiKey').value.trim(),
       courier_auto_book: Boolean(document.getElementById('courierAutoBook').checked)
     };
 
