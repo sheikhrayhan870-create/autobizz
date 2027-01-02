@@ -703,6 +703,14 @@ app.put('/api/pages/:pageId/settings', requireAuth, async (req, res) => {
     const authCheck = await getAuthorizedPage(req.params.pageId, req.user);
     if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
 
+    const existing = authCheck.page;
+    const nextCourierApiKey =
+      courier_api_key === undefined ? existing.courier_api_key : (courier_api_key || null);
+    const nextCourierSecretKey =
+      courier_secret_key === undefined ? existing.courier_secret_key : (courier_secret_key || null);
+    const nextBdcourierApiKey =
+      bdcourier_api_key === undefined ? existing.bdcourier_api_key : (bdcourier_api_key || null);
+
     const r = await pool.query(
       `UPDATE connected_pages
        SET page_name = COALESCE($2, page_name),
@@ -713,10 +721,10 @@ app.put('/api/pages/:pageId/settings', requireAuth, async (req, res) => {
            auto_pause_minutes = COALESCE($7, auto_pause_minutes),
            reply_delay_seconds = COALESCE($8, reply_delay_seconds),
            courier_provider = COALESCE($9, courier_provider),
-           courier_api_key = COALESCE($10, courier_api_key),
-           courier_secret_key = COALESCE($11, courier_secret_key),
+           courier_api_key = $10,
+           courier_secret_key = $11,
            courier_auto_book = COALESCE($12, courier_auto_book),
-           bdcourier_api_key = COALESCE($13, bdcourier_api_key)
+           bdcourier_api_key = $13
        WHERE page_id = $1
        RETURNING *`,
       [
@@ -729,10 +737,10 @@ app.put('/api/pages/:pageId/settings', requireAuth, async (req, res) => {
         auto_pause_minutes,
         reply_delay_seconds,
         courier_provider,
-        courier_api_key,
-        courier_secret_key,
+        nextCourierApiKey,
+        nextCourierSecretKey,
         courier_auto_book,
-        bdcourier_api_key
+        nextBdcourierApiKey
       ]
     );
     res.json(r.rows[0] || null);
