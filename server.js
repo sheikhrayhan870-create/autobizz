@@ -542,7 +542,9 @@ app.post('/webhooks/meta', async (req, res) => {
 
       const systemPrompt = `${page.system_prompt || 'You are a helpful sales assistant.'}\n\nAvailable Products:\n${productInfo || 'No products listed yet.'}`;
 
+      const history = await fetchConversationHistory(pageId, senderId, 6);
       let rawAiReply = '';
+      let structuredOrderData = null;
       const imageUrl = attachments[0]?.payload?.url;
 
       if (attachments.length > 0 && attachments[0].type === 'image' && imageUrl) {
@@ -554,22 +556,30 @@ app.post('/webhooks/meta', async (req, res) => {
           );
         } catch (visionErr) {
           console.error('Vision Error, falling back to text:', visionErr.response?.data || visionErr.message);
-          rawAiReply = await callOpenRouterText(
+          const aiResult = await callOpenRouterWithTools(
             systemPrompt,
-            messageText || 'কাস্টমার একটি ছবি পাঠিয়েছে, কিন্তু ছবিটি লোড করা যায়নি। ভদ্রভাবে আবার ছবি বা প্রোডাক্টের নাম জানতে চাও।'
+            messageText || 'কাস্টমার একটি ছবি পাঠিয়েছে, কিন্তু ছবিটি লোড করা যায়নি। ভদ্রভাবে আবার ছবি বা প্রোডাক্টের নাম জানতে চাও।',
+            history
           );
+          rawAiReply = aiResult.replyText;
+          structuredOrderData = aiResult.orderData;
         }
       } else if (attachments.length > 0 && attachments[0].type === 'audio') {
         rawAiReply = 'ধন্যবাদ আপনার ভয়েস মেসেজের জন্য! অনুগ্রহ করে একটু লিখে জানালে দ্রুত তথ্য দিতে পারব।';
       } else if (messageText || attachments.length > 0) {
-        rawAiReply = await callOpenRouterText(
+        const aiResult = await callOpenRouterWithTools(
           systemPrompt,
-          messageText || 'কাস্টমার একটি অ্যাটাচমেন্ট পাঠিয়েছে।'
+          messageText || 'কাস্টমার একটি অ্যাটাচমেন্ট পাঠিয়েছে।',
+          history
         );
+        rawAiReply = aiResult.replyText;
+        structuredOrderData = aiResult.orderData;
       }
 
-      if (rawAiReply) {
-        const { cleanReply, orderData } = extractOrderData(rawAiReply);
+      if (rawAiReply || structuredOrderData) {
+        const fallbackParsed = extractOrderData(rawAiReply);
+        const cleanReply = fallbackParsed.cleanReply;
+        const orderData = structuredOrderData || fallbackParsed.orderData;
         let finalReply = cleanReply || 'ধন্যবাদ! আপনার তথ্য পেয়েছি।';
         let savedOrderId = null;
 
@@ -632,7 +642,7 @@ async function chargeConversationCreditIfNeeded(page, senderId) {
     [page.owner_id, page.page_id, convKey, -CONVERSATION_CREDIT_COST, `Conversation charge for ${senderId}`]
   );
   await pool.query(
-    'UPDATE users SET credits_balance = credits_balance - $1 WHERE id = $2',
+    'UPDATE users SET credits_balance = GREATEST(0, credits_balance - $1) WHERE id = $2',
     [CONVERSATION_CREDIT_COST, page.owner_id]
   );
 }
@@ -1160,6 +1170,108 @@ app.post('/api/facebook/connect-pages', async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+async function fetchConversationHistory(pageId, senderId, limit = 6) {
+  const r = await pool.query(
+    `SELECT incoming_text, ai_reply
+     FROM messages
+     WHERE page_id = $1 AND sender_id = $2
+     ORDER BY created_at DESC
+     LIMIT $3`,
+    [pageId, senderId, limit]
+  );
+
+  const history = [];
+  for (const row of r.rows.reverse()) {
+    if (row.incoming_text && !row.incoming_text.startsWith('[')) {
+      history.push({ role: 'user', content: row.incoming_text });
+    }
+    if (row.ai_reply && row.ai_reply !== '[HUMAN_REPLY]') {
+      history.push({ role: 'assistant', content: row.ai_reply });
+    }
+  }
+  return history;
+}
+
+const ORDER_TOOL = [
+  {
+    type: 'function',
+    function: {
+      name: 'create_order',
+      description: 'Save a confirmed COD customer order when customer_name, phone, address, and items are known.',
+      parameters: {
+        type: 'object',
+        properties: {
+          customer_name: { type: 'string' },
+          phone: { type: 'string' },
+          address: { type: 'string' },
+          delivery_zone: { type: 'string', enum: ['inside_dhaka', 'outside_dhaka'] },
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string' },
+                qty: { type: 'number' },
+                unit_price: { type: 'number' }
+              },
+              required: ['name', 'qty', 'unit_price']
+            }
+          }
+        },
+        required: ['customer_name', 'phone', 'address', 'delivery_zone', 'items']
+      }
+    }
+  }
+];
+
+async function callOpenRouterWithTools(systemPrompt, userText, history = []) {
+  const messages = [
+    { role: 'system', content: systemPrompt },
+    ...history,
+    { role: 'user', content: userText }
+  ];
+
+  const response = await axios.post(
+    'https://openrouter.ai/api/v1/chat/completions',
+    {
+      model: process.env.OPENROUTER_TEXT_MODEL || 'openai/gpt-4o-mini',
+      messages,
+      tools: ORDER_TOOL,
+      tool_choice: 'auto'
+    },
+    {
+      headers: {
+        Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+        'Content-Type': 'application/json'
+      }
+    }
+  );
+
+  const msg = response.data.choices?.[0]?.message || {};
+  let orderData = null;
+
+  const toolCall = Array.isArray(msg.tool_calls)
+    ? msg.tool_calls.find((t) => t.function?.name === 'create_order')
+    : null;
+
+  if (toolCall?.function?.arguments) {
+    try {
+      orderData = JSON.parse(toolCall.function.arguments);
+    } catch (e) {
+      console.error('Tool JSON parse error:', e.message);
+    }
+  }
+
+  let content = msg.content || '';
+  if (!orderData && content) {
+    const fallback = extractOrderData(content);
+    content = fallback.cleanReply;
+    orderData = fallback.orderData;
+  }
+
+  return { replyText: content.trim(), orderData };
+}
 
 async function callOpenRouterText(systemPrompt, userText) {
   const response = await axios.post(
