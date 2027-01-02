@@ -282,6 +282,14 @@ async function handleStatusChange(orderId, newStatus) {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Status update failed');
+
+    if (newStatus === 'Confirmed') {
+      if (data.booked || data.courier_tracking_code) {
+        alert(`Confirmed & Steadfast Booked! Tracking: ${data.courier_tracking_code || 'Pending'}`);
+      } else if (data.booking_message) {
+        alert(data.booking_message);
+      }
+    }
     await loadOrders();
   } catch (err) {
     alert(err.message);
@@ -299,7 +307,7 @@ async function loadOrders() {
     return;
   }
 
-  const statuses = ['Pending', 'Confirmed', 'Holding', 'Shipped', 'Delivered', 'Returned', 'Cancelled'];
+  const statuses = ['Pending', 'Confirmed', 'Booked', 'Holding', 'Shipped', 'Delivered', 'Returned', 'Cancelled'];
 
   wrap.innerHTML = `
     <table class="orders-table">
