@@ -749,6 +749,39 @@ app.put('/api/pages/:pageId/settings', requireAuth, async (req, res) => {
   }
 });
 
+
+app.delete('/api/pages/:pageId', requireAuth, async (req, res) => {
+  try {
+    const authCheck = await getAuthorizedPage(req.params.pageId, req.user);
+    if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
+
+    const page = authCheck.page;
+    const token = String(page.page_access_token || '').trim();
+
+    if (token) {
+      try {
+        await axios.delete(
+          `https://graph.facebook.com/v20.0/${encodeURIComponent(page.page_id)}/subscribed_apps`,
+          { params: { access_token: token } }
+        );
+      } catch (fbErr) {
+        console.error('FB unsubscribe error:', fbErr.response?.data || fbErr.message);
+      }
+    }
+
+    await pool.query(
+      `UPDATE connected_pages
+       SET is_active = false, ai_enabled = false, page_access_token = ''
+       WHERE page_id = $1`,
+      [page.page_id]
+    );
+
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/dashboard/overview', requireAuth, async (req, res) => {
   const pageId = req.query.page_id;
   try {
