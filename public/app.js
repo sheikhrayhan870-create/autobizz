@@ -239,6 +239,34 @@ async function toggleAi(enableAi) {
   await loadInbox();
 }
 
+async function handleFraudCheck(orderId) {
+  try {
+    const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/fraud-check`, {
+      method: 'POST'
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Fraud check failed');
+    alert(`Order #${orderId} fraud risk: ${data.order?.fraud_risk_score ?? 'N/A'}%`);
+    await loadOrders();
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+async function handleBookCourier(orderId) {
+  try {
+    const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/book-courier`, {
+      method: 'POST'
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Courier booking failed');
+    alert(`Booked! Tracking: ${data.order?.courier_tracking_code || 'Pending'}`);
+    await loadOrders();
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
 async function loadOrders() {
   const q = activePageId ? `?page_id=${encodeURIComponent(activePageId)}` : '';
   const res = await fetch(`/api/orders${q}`);
@@ -249,10 +277,53 @@ async function loadOrders() {
     return;
   }
   wrap.innerHTML = `
-    <table style="width:100%;border-collapse:collapse">
-      <thead><tr><th>ID</th><th>Customer</th><th>Phone</th><th>Product</th><th>Amount</th><th>Status</th></tr></thead>
+    <table class="orders-table">
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Customer</th>
+          <th>Phone</th>
+          <th>Product</th>
+          <th>Amount</th>
+          <th>Status</th>
+          <th>Courier & Fraud</th>
+        </tr>
+      </thead>
       <tbody>
-        ${rows.map((o) => `<tr><td>#${o.id}</td><td>${o.customer_name || ''}</td><td>${o.phone || ''}</td><td>${o.product_name || ''}</td><td>৳${o.amount || 0}</td><td>${o.status || 'New'}</td></tr>`).join('')}
+        ${rows.map((o) => {
+          const riskText =
+            o.fraud_risk_score !== null && o.fraud_risk_score !== undefined
+              ? `Risk: ${o.fraud_risk_score}%`
+              : 'Risk: N/A';
+          const trackingText = o.courier_tracking_code
+            ? `${o.courier_provider || 'steadfast'}: ${o.courier_tracking_code} (${o.courier_status || 'booked'})`
+            : 'Not booked';
+
+          return `
+            <tr>
+              <td>#${o.id}</td>
+              <td>${o.customer_name || ''}</td>
+              <td>${o.phone || ''}</td>
+              <td>${o.product_name || ''}</td>
+              <td>৳${o.amount || 0}</td>
+              <td>${o.status || 'New'}</td>
+              <td>
+                <div class="courier-meta">${riskText} · ${trackingText}</div>
+                <div class="action-row">
+                  <button type="button" class="btn-sm" onclick="handleFraudCheck(${o.id})">Fraud Check</button>
+                  <button
+                    type="button"
+                    class="btn-sm"
+                    ${o.is_cancelled || o.courier_tracking_code ? 'disabled' : ''}
+                    onclick="handleBookCourier(${o.id})"
+                  >
+                    ${o.courier_tracking_code ? 'Booked' : 'Book Steadfast'}
+                  </button>
+                </div>
+              </td>
+            </tr>
+          `;
+        }).join('')}
       </tbody>
     </table>
   `;
@@ -288,16 +359,65 @@ function renderSettings() {
     return;
   }
   wrap.innerHTML = `
-    <label>System Prompt</label>
-    <textarea id="promptInput" rows="6" style="width:100%;margin:8px 0;padding:10px">${page.system_prompt || ''}</textarea>
+    <div class="field-group">
+      <label for="promptInput">System Prompt</label>
+      <textarea id="promptInput" rows="6" style="width:100%;margin:6px 0 12px;padding:10px;border:1px solid #cbd5e1;border-radius:8px">${page.system_prompt || ''}</textarea>
+    </div>
+
+    <div class="settings-grid">
+      <div class="field-group">
+        <label for="courierProvider">Courier Provider</label>
+        <select id="courierProvider">
+          <option value="steadfast" ${(page.courier_provider || 'steadfast') === 'steadfast' ? 'selected' : ''}>Steadfast</option>
+        </select>
+      </div>
+      <div class="field-group">
+        <label for="courierApiKey">Steadfast API Key</label>
+        <input id="courierApiKey" type="password" value="${page.courier_api_key || ''}" placeholder="Steadfast API Key" autocomplete="off" />
+      </div>
+      <div class="field-group">
+        <label for="courierSecretKey">Steadfast Secret Key</label>
+        <input id="courierSecretKey" type="password" value="${page.courier_secret_key || ''}" placeholder="Steadfast Secret Key" autocomplete="off" />
+      </div>
+      <div class="field-group">
+        <label for="bdcourierApiKey">BDcourier API Key</label>
+        <input id="bdcourierApiKey" type="password" value="${page.bdcourier_api_key || ''}" placeholder="BDcourier Bearer API Key" autocomplete="off" />
+      </div>
+    </div>
+
+    <label style="display:flex;align-items:center;gap:8px;margin:12px 0 16px;font-size:14px">
+      <input id="courierAutoBook" type="checkbox" ${page.courier_auto_book ? 'checked' : ''} />
+      <span>Auto-book confirmed COD orders on Steadfast</span>
+    </label>
+
     <button id="savePromptBtn" class="btn-send" type="button">Save Settings</button>
+    <div id="settingsStatus" class="status-msg"></div>
   `;
+
   document.getElementById('savePromptBtn').onclick = async () => {
-    await fetch(`/api/pages/${encodeURIComponent(activePageId)}/settings`, {
+    const statusEl = document.getElementById('settingsStatus');
+    const payload = {
+      system_prompt: document.getElementById('promptInput').value,
+      courier_provider: document.getElementById('courierProvider').value,
+      courier_api_key: document.getElementById('courierApiKey').value.trim(),
+      courier_secret_key: document.getElementById('courierSecretKey').value.trim(),
+      bdcourier_api_key: document.getElementById('bdcourierApiKey').value.trim(),
+      courier_auto_book: Boolean(document.getElementById('courierAutoBook').checked)
+    };
+
+    const res = await fetch(`/api/pages/${encodeURIComponent(activePageId)}/settings`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ system_prompt: document.getElementById('promptInput').value })
+      body: JSON.stringify(payload)
     });
+    const data = await res.json();
+    if (!res.ok) {
+      statusEl.style.color = '#b91c1c';
+      statusEl.textContent = data.error || 'Failed to save settings';
+      return;
+    }
+    statusEl.style.color = '#0f766e';
+    statusEl.textContent = 'Settings saved.';
     await loadPages();
   };
 }
