@@ -7,11 +7,13 @@
   <link rel="stylesheet" href="/styles.css" />
   <style>
     .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin: 12px 0; }
-    .field-group { display: flex; flex-direction: column; gap: 6px; }
+    .field-group { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
     .field-group label { font-size: 13px; font-weight: 600; color: #334155; }
-    .field-group input, .field-group select { padding: 9px 10px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; }
+    .field-group input, .field-group select, .field-group textarea { padding: 9px 10px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; font-size: 14px; }
+    .orders-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 12px; flex-wrap: wrap; }
     .orders-table { width: 100%; border-collapse: collapse; font-size: 14px; }
     .orders-table th, .orders-table td { padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: left; vertical-align: top; }
+    .status-select { padding: 5px 8px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; font-size: 13px; cursor: pointer; }
     .btn-sm { padding: 5px 10px; border-radius: 6px; border: 1px solid #cbd5e1; background: #fff; cursor: pointer; font-size: 12px; }
     .btn-sm:disabled { opacity: 0.55; cursor: not-allowed; }
     .courier-meta { font-size: 12px; color: #475569; margin-bottom: 6px; }
@@ -106,7 +108,10 @@
       </section>
 
       <section id="tab-orders" class="tab-panel card-panel">
-        <h2>Orders</h2>
+        <div class="orders-header">
+          <h2 style="margin:0">Orders</h2>
+          <button id="openNewOrderBtn" class="btn-send" type="button">+ New Order</button>
+        </div>
         <div id="ordersTableWrap"></div>
       </section>
 
@@ -125,6 +130,64 @@
         <div id="adminWrap"></div>
       </section>
     </main>
+  </div>
+
+  <!-- New Order Modal -->
+  <div id="newOrderModal" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:9999;align-items:center;justify-content:center;padding:16px">
+    <div style="background:#fff;color:#0f172a;width:100%;max-width:440px;border-radius:12px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,.25)">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+        <h3 style="margin:0;font-size:18px">New Order</h3>
+        <button id="closeNewOrderBtn" type="button" style="border:none;background:transparent;font-size:20px;cursor:pointer">&times;</button>
+      </div>
+      <form id="newOrderForm">
+        <div class="field-group">
+          <label for="orderStatusSelect">Status</label>
+          <select id="orderStatusSelect">
+            <option value="Pending" selected>Pending</option>
+            <option value="Confirmed">Confirmed</option>
+            <option value="Holding">Holding</option>
+            <option value="Shipped">Shipped</option>
+            <option value="Delivered">Delivered</option>
+            <option value="Returned">Returned</option>
+            <option value="Cancelled">Cancelled</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="orderCustomerName">Customer Name</label>
+          <input id="orderCustomerName" type="text" required placeholder="e.g. Rahim Uddin" />
+        </div>
+        <div class="field-group">
+          <label for="orderPhone">Phone</label>
+          <input id="orderPhone" type="text" required placeholder="01XXXXXXXXX" />
+        </div>
+        <div class="field-group">
+          <label for="orderAddress">Address</label>
+          <input id="orderAddress" type="text" required placeholder="Full delivery address" />
+        </div>
+        <div class="field-group">
+          <label for="orderProduct">Product Name</label>
+          <input id="orderProduct" type="text" required placeholder="Product name" />
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <div class="field-group">
+            <label for="orderQty">Quantity</label>
+            <input id="orderQty" type="number" min="1" value="1" required />
+          </div>
+          <div class="field-group">
+            <label for="orderAmount">Amount (৳)</label>
+            <input id="orderAmount" type="number" min="0" value="0" required />
+          </div>
+        </div>
+        <div class="field-group">
+          <label for="orderNote">Note (Optional)</label>
+          <input id="orderNote" type="text" placeholder="Delivery note..." />
+        </div>
+        <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:12px">
+          <button id="cancelNewOrderBtn" type="button" class="btn-outline">Cancel</button>
+          <button type="submit" class="btn-send">Save Order</button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <!-- Facebook Page Connect Modal -->
