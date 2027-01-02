@@ -177,7 +177,8 @@ function extractOrderData(aiReply) {
   }
 }
 
-function normalizeOrderForDb(orderData) {
+// --- Smart Catalog: Server-side delivery zone charge & subtotal ---
+function normalizeOrderForDb(orderData, page = null) {
   const items = Array.isArray(orderData.items) ? orderData.items : [];
   const productName =
     items.length > 0
@@ -195,17 +196,11 @@ function normalizeOrderForDb(orderData) {
       : Number(orderData.subtotal || 0);
 
   const deliveryZone = orderData.delivery_zone === 'inside_dhaka' ? 'inside_dhaka' : 'outside_dhaka';
-  const deliveryCharge =
-    orderData.delivery_charge !== undefined
-      ? Number(orderData.delivery_charge)
-      : deliveryZone === 'inside_dhaka'
-        ? 60
-        : 120;
+  const insideCharge = Number(page?.inside_dhaka_charge ?? 60);
+  const outsideCharge = Number(page?.outside_dhaka_charge ?? 120);
+  const deliveryCharge = deliveryZone === 'inside_dhaka' ? insideCharge : outsideCharge;
 
-  const total =
-    orderData.total !== undefined && Number(orderData.total) > 0
-      ? Number(orderData.total)
-      : computedSubtotal + deliveryCharge;
+  const total = computedSubtotal + deliveryCharge;
 
   return {
     customer_name: String(orderData.customer_name || '').trim(),
@@ -219,6 +214,37 @@ function normalizeOrderForDb(orderData) {
     total,
     items
   };
+}
+
+// --- Smart Catalog: Atomic stock deduction (prevents double-deduct) ---
+async function deductStockForOrder(orderId) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const oRes = await client.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
+    const order = oRes.rows[0];
+    if (!order || order.stock_deducted || order.is_cancelled) {
+      await client.query('COMMIT');
+      return;
+    }
+
+    const qty = Math.max(1, Number(order.quantity || 1));
+    await client.query(
+      `UPDATE products
+       SET stock_qty = GREATEST(0, stock_qty - $2)
+       WHERE page_id = $1
+         AND ($3 ILIKE '%' || name || '%' OR name ILIKE '%' || $3 || '%')`,
+      [order.page_id, qty, order.product_name || '']
+    );
+
+    await client.query('UPDATE orders SET stock_deducted = TRUE WHERE id = $1', [order.id]);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('Stock deduction error:', err.message);
+  } finally {
+    client.release();
+  }
 }
 
 function buildOrderSummaryMessage(order, orderId) {
@@ -421,7 +447,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
 // --- Helper: Fetch Facebook User Profile (Name & Avatar) ---
 async function fetchFacebookUserProfile(senderId, pageAccessToken) {
   try {
-    const r = await axios.get('https://graph.facebook.com/v20.0/' + senderId, {
+    const r = await axios.get('[https://graph.facebook.com/v20.0/](https://graph.facebook.com/v20.0/)' + senderId, {
       params: {
         fields: 'first_name,last_name,profile_pic',
         access_token: pageAccessToken
@@ -463,162 +489,166 @@ app.post('/webhooks/meta', async (req, res) => {
       for (const webhookEvent of entry.messaging || []) {
         if (!webhookEvent || !webhookEvent.message || webhookEvent.message.is_echo) continue;
 
-      const senderId = String(webhookEvent.sender.id);
-      const messageId = webhookEvent.message.mid;
-      const messageText = webhookEvent.message.text || '';
-      const attachments = webhookEvent.message.attachments || [];
+        const senderId = String(webhookEvent.sender.id);
+        const messageId = webhookEvent.message.mid;
+        const messageText = webhookEvent.message.text || '';
+        const attachments = webhookEvent.message.attachments || [];
 
-      const existing = await pool.query('SELECT id FROM messages WHERE message_id = $1', [messageId]);
-      if (existing.rows.length > 0) continue;
+        const existing = await pool.query('SELECT id FROM messages WHERE message_id = $1', [messageId]);
+        if (existing.rows.length > 0) continue;
 
-      const pageRes = await pool.query(
-        'SELECT * FROM connected_pages WHERE page_id = $1 AND is_active = true',
-        [pageId]
-      );
-      if (pageRes.rows.length === 0) continue;
-      const page = pageRes.rows[0];
-
-      await pool.query(
-        `INSERT INTO conversations (page_id, sender_id, last_message_at)
-         VALUES ($1, $2, now())
-         ON CONFLICT (page_id, sender_id)
-         DO UPDATE SET last_message_at = now()`,
-        [pageId, senderId]
-      );
-
-      const convRes = await pool.query(
-        'SELECT sender_name, sender_avatar_url, human_paused_until FROM conversations WHERE page_id = $1 AND sender_id = $2',
-        [pageId, senderId]
-      );
-      const convRow = convRes.rows[0];
-
-      if (!convRow?.sender_name) {
-        const profile = await fetchFacebookUserProfile(senderId, page.page_access_token);
-        if (profile.name || profile.avatar) {
-          await pool.query(
-            `UPDATE conversations
-             SET sender_name = COALESCE($3, sender_name),
-                 sender_avatar_url = COALESCE($4, sender_avatar_url)
-             WHERE page_id = $1 AND sender_id = $2`,
-            [pageId, senderId, profile.name, profile.avatar]
-          );
-        }
-      }
-
-      const pausedUntil = convRow?.human_paused_until;
-      const isHumanPaused = pausedUntil && new Date(pausedUntil) > new Date();
-
-      const msgType =
-        attachments.length > 0
-          ? attachments[0].type === 'image'
-            ? 'image'
-            : attachments[0].type === 'audio'
-              ? 'audio'
-              : 'attachment'
-          : 'text';
-
-      if (page.ai_enabled === false || isHumanPaused) {
-        await pool.query(
-          `INSERT INTO messages (page_id, sender_id, message_id, message_type, incoming_text, ai_reply)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [pageId, senderId, messageId, msgType, messageText || `[${msgType}]`, null]
+        const pageRes = await pool.query(
+          'SELECT * FROM connected_pages WHERE page_id = $1 AND is_active = true',
+          [pageId]
         );
-        continue;
-      }
+        if (pageRes.rows.length === 0) continue;
+        const page = pageRes.rows[0];
 
-      const delaySec = Number(page.reply_delay_seconds || 0);
-      if (delaySec > 0) {
-        await new Promise((r) => setTimeout(r, Math.min(delaySec, 15) * 1000));
-      }
+        await pool.query(
+          `INSERT INTO conversations (page_id, sender_id, last_message_at)
+           VALUES ($1, $2, now())
+           ON CONFLICT (page_id, sender_id)
+           DO UPDATE SET last_message_at = now()`,
+          [pageId, senderId]
+        );
 
-      const prodRes = await pool.query(
-        'SELECT name, price, description FROM products WHERE page_id = $1',
-        [pageId]
-      );
-      const productInfo = prodRes.rows
-        .map((p) => `- ${p.name}: ${p.price} Tk (${p.description})`)
-        .join('\n');
+        const convRes = await pool.query(
+          'SELECT sender_name, sender_avatar_url, human_paused_until FROM conversations WHERE page_id = $1 AND sender_id = $2',
+          [pageId, senderId]
+        );
+        const convRow = convRes.rows[0];
 
-      const systemPrompt = `${page.system_prompt || 'You are a helpful sales assistant.'}\n\nAvailable Products:\n${productInfo || 'No products listed yet.'}`;
+        if (!convRow?.sender_name) {
+          const profile = await fetchFacebookUserProfile(senderId, page.page_access_token);
+          if (profile.name || profile.avatar) {
+            await pool.query(
+              `UPDATE conversations
+               SET sender_name = COALESCE($3, sender_name),
+                   sender_avatar_url = COALESCE($4, sender_avatar_url)
+               WHERE page_id = $1 AND sender_id = $2`,
+              [pageId, senderId, profile.name, profile.avatar]
+            );
+          }
+        }
 
-      const history = await fetchConversationHistory(pageId, senderId, 6);
-      let rawAiReply = '';
-      let structuredOrderData = null;
-      const imageUrl = attachments[0]?.payload?.url;
+        const pausedUntil = convRow?.human_paused_until;
+        const isHumanPaused = pausedUntil && new Date(pausedUntil) > new Date();
 
-      if (attachments.length > 0 && attachments[0].type === 'image' && imageUrl) {
-        try {
-          rawAiReply = await callOpenRouterVision(
-            systemPrompt,
-            imageUrl,
-            messageText || 'কাস্টমার এই প্রোডাক্টের ছবি পাঠিয়েছে। দাম ও তথ্য জানিয়ে রিপ্লাই দাও।'
+        const msgType =
+          attachments.length > 0
+            ? attachments[0].type === 'image'
+              ? 'image'
+              : attachments[0].type === 'audio'
+                ? 'audio'
+                : 'attachment'
+            : 'text';
+
+        if (page.ai_enabled === false || isHumanPaused) {
+          await pool.query(
+            `INSERT INTO messages (page_id, sender_id, message_id, message_type, incoming_text, ai_reply)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [pageId, senderId, messageId, msgType, messageText || `[${msgType}]`, null]
           );
-        } catch (visionErr) {
-          console.error('Vision Error, falling back to text:', visionErr.response?.data || visionErr.message);
+          continue;
+        }
+
+        const delaySec = Number(page.reply_delay_seconds || 0);
+        if (delaySec > 0) {
+          await new Promise((r) => setTimeout(r, Math.min(delaySec, 15) * 1000));
+        }
+
+        const prodRes = await pool.query(
+          'SELECT name, sku, price, stock_qty, description, image_url FROM products WHERE page_id = $1',
+          [pageId]
+        );
+        const productInfo = prodRes.rows
+          .map((p) => {
+            const stockLabel = Number(p.stock_qty || 0) > 0 ? `In stock (${p.stock_qty})` : 'OUT OF STOCK';
+            const skuLabel = p.sku ? ` [SKU: ${p.sku}]` : '';
+            return `- ${p.name}${skuLabel}: ${p.price} Tk | ${stockLabel} | ${p.description || ''}`;
+          })
+          .join('\n');
+
+        const deliveryNote = `Delivery Charge: Inside Dhaka ৳${Number(page.inside_dhaka_charge ?? 60)}, Outside Dhaka ৳${Number(page.outside_dhaka_charge ?? 120)}. Do NOT confirm orders for OUT OF STOCK products.`;
+        const systemPrompt = `${page.system_prompt || 'You are a helpful sales assistant.'}\n\n${deliveryNote}\n\nAvailable Products:\n${productInfo || 'No products listed yet.'}`;
+
+        const history = await fetchConversationHistory(pageId, senderId, 6);
+        let rawAiReply = '';
+        let structuredOrderData = null;
+        const imageUrl = attachments[0]?.payload?.url;
+
+        if (attachments.length > 0 && attachments[0].type === 'image' && imageUrl) {
+          try {
+            rawAiReply = await callOpenRouterVision(
+              systemPrompt,
+              imageUrl,
+              messageText || 'কাস্টমার এই প্রোডাক্টের ছবি পাঠিয়েছে। দাম ও তথ্য জানিয়ে রিপ্লাই দাও।'
+            );
+          } catch (visionErr) {
+            console.error('Vision Error, falling back to text:', visionErr.response?.data || visionErr.message);
+            const aiResult = await callOpenRouterWithTools(
+              systemPrompt,
+              messageText || 'কাস্টমার একটি ছবি পাঠিয়েছে, কিন্তু ছবিটি লোড করা যায়নি। ভদ্রভাবে আবার ছবি বা প্রোডাক্টের নাম জানতে চাও।',
+              history
+            );
+            rawAiReply = aiResult.replyText;
+            structuredOrderData = aiResult.orderData;
+          }
+        } else if (attachments.length > 0 && attachments[0].type === 'audio') {
+          rawAiReply = 'ধন্যবাদ আপনার ভয়েস মেসেজের জন্য! অনুগ্রহ করে একটু লিখে জানালে দ্রুত তথ্য দিতে পারব।';
+        } else if (messageText || attachments.length > 0) {
           const aiResult = await callOpenRouterWithTools(
             systemPrompt,
-            messageText || 'কাস্টমার একটি ছবি পাঠিয়েছে, কিন্তু ছবিটি লোড করা যায়নি। ভদ্রভাবে আবার ছবি বা প্রোডাক্টের নাম জানতে চাও।',
+            messageText || 'কাস্টমার একটি অ্যাটাচমেন্ট পাঠিয়েছে।',
             history
           );
           rawAiReply = aiResult.replyText;
           structuredOrderData = aiResult.orderData;
         }
-      } else if (attachments.length > 0 && attachments[0].type === 'audio') {
-        rawAiReply = 'ধন্যবাদ আপনার ভয়েস মেসেজের জন্য! অনুগ্রহ করে একটু লিখে জানালে দ্রুত তথ্য দিতে পারব।';
-      } else if (messageText || attachments.length > 0) {
-        const aiResult = await callOpenRouterWithTools(
-          systemPrompt,
-          messageText || 'কাস্টমার একটি অ্যাটাচমেন্ট পাঠিয়েছে।',
-          history
-        );
-        rawAiReply = aiResult.replyText;
-        structuredOrderData = aiResult.orderData;
-      }
 
-      if (rawAiReply || structuredOrderData) {
-        const fallbackParsed = extractOrderData(rawAiReply);
-        const cleanReply = fallbackParsed.cleanReply;
-        const orderData = structuredOrderData || fallbackParsed.orderData;
-        let finalReply = cleanReply || 'ধন্যবাদ! আপনার তথ্য পেয়েছি।';
-        let savedOrderId = null;
+        if (rawAiReply || structuredOrderData) {
+          const fallbackParsed = extractOrderData(rawAiReply);
+          const cleanReply = fallbackParsed.cleanReply;
+          const orderData = structuredOrderData || fallbackParsed.orderData;
+          let finalReply = cleanReply || 'ধন্যবাদ! আপনার তথ্য পেয়েছি।';
+          let savedOrderId = null;
 
-        if (orderData && orderData.customer_name && orderData.phone && orderData.address) {
-          const norm = normalizeOrderForDb(orderData);
-          const noteText = `Delivery: ${norm.delivery_zone} (৳${norm.delivery_charge}) | Subtotal: ৳${norm.subtotal}`;
+          if (orderData && orderData.customer_name && orderData.phone && orderData.address) {
+            const norm = normalizeOrderForDb(orderData, page);
+            const noteText = `Delivery: ${norm.delivery_zone} (৳${norm.delivery_charge}) | Subtotal: ৳${norm.subtotal}`;
 
-          const orderInsert = await pool.query(
-            `INSERT INTO orders (page_id, sender_id, customer_name, phone, address, product_name, quantity, amount, note, status, is_cancelled)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'Pending Confirm',false)
-             RETURNING id`,
-            [
-              pageId,
-              senderId,
-              norm.customer_name,
-              norm.phone,
-              norm.address,
-              norm.product_name,
-              norm.quantity,
-              norm.total,
-              noteText
-            ]
+            const orderInsert = await pool.query(
+              `INSERT INTO orders (page_id, sender_id, customer_name, phone, address, product_name, quantity, amount, note, status, is_cancelled)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'Pending Confirm',false)
+               RETURNING id`,
+              [
+                pageId,
+                senderId,
+                norm.customer_name,
+                norm.phone,
+                norm.address,
+                norm.product_name,
+                norm.quantity,
+                norm.total,
+                noteText
+              ]
+            );
+
+            savedOrderId = orderInsert.rows[0]?.id;
+
+            const summaryMsg = buildOrderSummaryMessage(norm, savedOrderId);
+            finalReply = cleanReply ? `${cleanReply}\n\n${summaryMsg}` : summaryMsg;
+          }
+
+          await sendFacebookMessage(page.page_access_token, senderId, finalReply);
+          await pool.query(
+            `INSERT INTO messages (page_id, sender_id, message_id, message_type, incoming_text, ai_reply)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [pageId, senderId, messageId, msgType, messageText || `[${msgType}]`, finalReply]
           );
 
-          savedOrderId = orderInsert.rows[0]?.id;
-
-          // Auto-book is intentionally OFF by default; booking runs after merchant confirms in Dashboard.
-          const summaryMsg = buildOrderSummaryMessage(norm, savedOrderId);
-          finalReply = cleanReply ? `${cleanReply}\n\n${summaryMsg}` : summaryMsg;
+          await chargeConversationCreditIfNeeded(page, senderId);
         }
-
-        await sendFacebookMessage(page.page_access_token, senderId, finalReply);
-        await pool.query(
-          `INSERT INTO messages (page_id, sender_id, message_id, message_type, incoming_text, ai_reply)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [pageId, senderId, messageId, msgType, messageText || `[${msgType}]`, finalReply]
-        );
-
-        await chargeConversationCreditIfNeeded(page, senderId);
-      }
       }
     }
   } catch (err) {
@@ -697,7 +727,9 @@ app.put('/api/pages/:pageId/settings', requireAuth, async (req, res) => {
     courier_api_key,
     courier_secret_key,
     courier_auto_book,
-    bdcourier_api_key
+    bdcourier_api_key,
+    inside_dhaka_charge,
+    outside_dhaka_charge
   } = req.body;
   try {
     const authCheck = await getAuthorizedPage(req.params.pageId, req.user);
@@ -724,7 +756,9 @@ app.put('/api/pages/:pageId/settings', requireAuth, async (req, res) => {
            courier_api_key = $10,
            courier_secret_key = $11,
            courier_auto_book = COALESCE($12, courier_auto_book),
-           bdcourier_api_key = $13
+           bdcourier_api_key = $13,
+           inside_dhaka_charge = COALESCE($14, inside_dhaka_charge),
+           outside_dhaka_charge = COALESCE($15, outside_dhaka_charge)
        WHERE page_id = $1
        RETURNING *`,
       [
@@ -740,7 +774,9 @@ app.put('/api/pages/:pageId/settings', requireAuth, async (req, res) => {
         nextCourierApiKey,
         nextCourierSecretKey,
         courier_auto_book,
-        nextBdcourierApiKey
+        nextBdcourierApiKey,
+        inside_dhaka_charge !== undefined ? Number(inside_dhaka_charge) : null,
+        outside_dhaka_charge !== undefined ? Number(outside_dhaka_charge) : null
       ]
     );
     res.json(r.rows[0] || null);
@@ -748,7 +784,6 @@ app.put('/api/pages/:pageId/settings', requireAuth, async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
-
 
 app.delete('/api/pages/:pageId', requireAuth, async (req, res) => {
   try {
@@ -761,7 +796,7 @@ app.delete('/api/pages/:pageId', requireAuth, async (req, res) => {
     if (token) {
       try {
         await axios.delete(
-          `https://graph.facebook.com/v20.0/${encodeURIComponent(page.page_id)}/subscribed_apps`,
+          `[https://graph.facebook.com/v20.0/$](https://graph.facebook.com/v20.0/$){encodeURIComponent(page.page_id)}/subscribed_apps`,
           { params: { access_token: token } }
         );
       } catch (fbErr) {
@@ -1013,6 +1048,10 @@ app.patch('/api/orders/:id/status', requireAuth, async (req, res) => {
     );
     const updatedOrder = r.rows[0];
 
+    if (nextStatus === 'Confirmed' && !updatedOrder.is_cancelled) {
+      await deductStockForOrder(updatedOrder.id);
+    }
+
     if (nextStatus === 'Confirmed' && !updatedOrder.is_cancelled && !updatedOrder.courier_tracking_code) {
       const page = authCheck.page;
       if (!page.courier_api_key || !page.courier_secret_key) {
@@ -1124,6 +1163,8 @@ app.post('/api/orders/:id/book-courier', requireAuth, async (req, res) => {
     const parcel = await createSteadfastParcel(authCheck.page, order.id, order);
     if (!parcel.ok) return res.status(400).json({ error: parcel.error });
 
+    await deductStockForOrder(order.id);
+
     const u = await pool.query(
       `UPDATE orders
        SET courier_provider = 'steadfast',
@@ -1152,6 +1193,7 @@ app.post('/api/orders/:id/confirm-and-book', requireAuth, async (req, res) => {
     if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
 
     await pool.query(`UPDATE orders SET status = 'Confirmed' WHERE id = $1`, [order.id]);
+    await deductStockForOrder(order.id);
 
     const page = authCheck.page;
     if (!page.courier_api_key || !page.courier_secret_key) {
@@ -1226,16 +1268,61 @@ app.get('/api/products', requireAuth, async (req, res) => {
 });
 
 app.post('/api/products', requireAuth, async (req, res) => {
-  const { page_id, name, price, description } = req.body;
+  const { page_id, name, sku, price, stock_qty, description, image_url } = req.body;
   try {
     const authCheck = await getAuthorizedPage(page_id, req.user);
     if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
 
     const result = await pool.query(
-      'INSERT INTO products (page_id, name, price, description) VALUES ($1, $2, $3, $4) RETURNING *',
-      [page_id, name, price, description]
+      `INSERT INTO products (page_id, name, sku, price, stock_qty, description, image_url)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING *`,
+      [
+        page_id,
+        name,
+        sku || null,
+        Number(price || 0),
+        Math.max(0, Number(stock_qty || 0)),
+        description || '',
+        image_url || null
+      ]
     );
     res.json(result.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/products/:id', requireAuth, async (req, res) => {
+  const { name, sku, price, stock_qty, description, image_url } = req.body;
+  try {
+    const prRes = await pool.query('SELECT page_id FROM products WHERE id = $1 LIMIT 1', [req.params.id]);
+    if (!prRes.rows.length) return res.status(404).json({ error: 'Product not found' });
+
+    const authCheck = await getAuthorizedPage(prRes.rows[0].page_id, req.user);
+    if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
+
+    const r = await pool.query(
+      `UPDATE products
+       SET name = COALESCE($2, name),
+           sku = COALESCE($3, sku),
+           price = COALESCE($4, price),
+           stock_qty = COALESCE($5, stock_qty),
+           description = COALESCE($6, description),
+           image_url = COALESCE($7, image_url)
+       WHERE id = $1
+       RETURNING *`,
+      [
+        req.params.id,
+        name !== undefined ? name : null,
+        sku !== undefined ? sku : null,
+        price !== undefined ? Number(price) : null,
+        stock_qty !== undefined ? Math.max(0, Number(stock_qty)) : null,
+        description !== undefined ? description : null,
+        image_url !== undefined ? image_url : null
+      ]
+    );
+    res.json(r.rows[0]);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1327,12 +1414,12 @@ app.get('/auth/facebook', async (req, res) => {
 
   const configId = process.env.META_CONFIG_ID;
   const authUrl = configId
-    ? 'https://www.facebook.com/v20.0/dialog/oauth' +
+    ? '[https://www.facebook.com/v20.0/dialog/oauth](https://www.facebook.com/v20.0/dialog/oauth)' +
       `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
       `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
       `&state=${encodeURIComponent(state)}` +
       `&config_id=${encodeURIComponent(configId)}`
-    : 'https://www.facebook.com/v20.0/dialog/oauth' +
+    : '[https://www.facebook.com/v20.0/dialog/oauth](https://www.facebook.com/v20.0/dialog/oauth)' +
       `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
       `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
       `&state=${encodeURIComponent(state)}` +
@@ -1349,7 +1436,7 @@ app.get('/auth/facebook/callback', async (req, res) => {
   if (!session) return res.redirect('/dashboard?fb_error=invalid_state');
 
   try {
-    const tokenRes = await axios.get('https://graph.facebook.com/v20.0/oauth/access_token', {
+    const tokenRes = await axios.get('[https://graph.facebook.com/v20.0/oauth/access_token](https://graph.facebook.com/v20.0/oauth/access_token)', {
       params: {
         client_id: process.env.META_APP_ID,
         client_secret: process.env.META_APP_SECRET,
@@ -1359,7 +1446,7 @@ app.get('/auth/facebook/callback', async (req, res) => {
     });
 
     const userAccessToken = tokenRes.data.access_token;
-    const pagesRes = await axios.get('https://graph.facebook.com/v20.0/me/accounts', {
+    const pagesRes = await axios.get('[https://graph.facebook.com/v20.0/me/accounts](https://graph.facebook.com/v20.0/me/accounts)', {
       params: {
         access_token: userAccessToken,
         fields: 'id,name,access_token,picture.type(large){url}',
@@ -1372,10 +1459,10 @@ app.get('/auth/facebook/callback', async (req, res) => {
 
     if (fbPages.length === 0) {
       try {
-        const meRes = await axios.get('https://graph.facebook.com/v20.0/me', {
+        const meRes = await axios.get('[https://graph.facebook.com/v20.0/me](https://graph.facebook.com/v20.0/me)', {
           params: { access_token: userAccessToken, fields: 'id,name' }
         });
-        const bizRes = await axios.get('https://graph.facebook.com/v20.0/me/businesses', {
+        const bizRes = await axios.get('[https://graph.facebook.com/v20.0/me/businesses](https://graph.facebook.com/v20.0/me/businesses)', {
           params: { access_token: userAccessToken, fields: 'id,name' }
         });
         console.log('FB token user:', meRes.data, 'businesses:', bizRes.data?.data || []);
@@ -1419,7 +1506,7 @@ app.post('/api/facebook/connect-pages', requireAuth, async (req, res) => {
   try {
     for (const p of selected) {
       await axios.post(
-        'https://graph.facebook.com/v20.0/' + p.id + '/subscribed_apps',
+        '[https://graph.facebook.com/v20.0/](https://graph.facebook.com/v20.0/)' + p.id + '/subscribed_apps',
         null,
         { params: { subscribed_fields: 'messages,messaging_postbacks', access_token: p.access_token } }
       );
@@ -1510,7 +1597,7 @@ async function callOpenRouterWithTools(systemPrompt, userText, history = []) {
   ];
 
   const response = await axios.post(
-    'https://openrouter.ai/api/v1/chat/completions',
+    '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
     {
       model: process.env.OPENROUTER_TEXT_MODEL || 'openai/gpt-4o-mini',
       messages,
@@ -1553,7 +1640,7 @@ async function callOpenRouterWithTools(systemPrompt, userText, history = []) {
 
 async function callOpenRouterText(systemPrompt, userText) {
   const response = await axios.post(
-    'https://openrouter.ai/api/v1/chat/completions',
+    '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
     {
       model: process.env.OPENROUTER_TEXT_MODEL || 'openai/gpt-4o-mini',
       messages: [
@@ -1574,7 +1661,7 @@ async function callOpenRouterText(systemPrompt, userText) {
 
 async function callOpenRouterVision(systemPrompt, imageUrl, promptText) {
   const response = await axios.post(
-    'https://openrouter.ai/api/v1/chat/completions',
+    '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
     {
       model: process.env.OPENROUTER_VISION_MODEL || 'openai/gpt-4o-mini',
       messages: [
@@ -1603,7 +1690,7 @@ async function checkFraudWithBDCourier(phone, apiKey) {
   if (!phone || !apiKey) return null;
   try {
     const res = await axios.post(
-      'https://bdcourier.com/api/courier-check',
+      '[https://bdcourier.com/api/courier-check](https://bdcourier.com/api/courier-check)',
       { phone },
       {
         headers: {
@@ -1626,7 +1713,7 @@ async function createSteadfastParcel(page, orderId, order) {
   }
   try {
     const res = await axios.post(
-      'https://portal.packzy.com/api/v1/create_order',
+      '[https://portal.packzy.com/api/v1/create_order](https://portal.packzy.com/api/v1/create_order)',
       {
         invoice: `AB-${orderId}`,
         recipient_name: order.customer_name,
@@ -1665,7 +1752,7 @@ async function sendFacebookMessage(pageAccessToken, recipientId, text) {
   if (!token) throw new Error('Facebook page access token is missing');
   if (!recipient) throw new Error('Facebook recipient ID is missing');
   await axios.post(
-    'https://graph.facebook.com/v20.0/me/messages?access_token=' + encodeURIComponent(token),
+    '[https://graph.facebook.com/v20.0/me/messages?access_token=](https://graph.facebook.com/v20.0/me/messages?access_token=)' + encodeURIComponent(token),
     {
       recipient: { id: recipient },
       message: { text }
