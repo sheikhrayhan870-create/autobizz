@@ -605,7 +605,43 @@ app.post('/webhooks/meta', async (req, res) => {
           );
 
           savedOrderId = orderInsert.rows[0]?.id;
-          const summaryMsg = buildOrderSummaryMessage(norm, savedOrderId);
+
+          if (savedOrderId && page.bdcourier_api_key) {
+            const fraudData = await checkFraudWithBDCourier(norm.phone, page.bdcourier_api_key);
+            if (fraudData) {
+              const riskScore =
+                typeof fraudData.risk_score === 'number'
+                  ? fraudData.risk_score
+                  : typeof fraudData.courierData?.summary?.success_ratio === 'number'
+                    ? Number((100 - fraudData.courierData.summary.success_ratio).toFixed(2))
+                    : null;
+              await pool.query(
+                'UPDATE orders SET fraud_risk_score = $2, fraud_summary = $3::jsonb WHERE id = $1',
+                [savedOrderId, riskScore, JSON.stringify(fraudData)]
+              );
+            }
+          }
+
+          let trackingNote = '';
+          if (savedOrderId && page.courier_auto_book === true && page.courier_api_key && page.courier_secret_key) {
+            const parcel = await createSteadfastParcel(page, savedOrderId, { ...norm, note: noteText });
+            if (parcel.ok) {
+              await pool.query(
+                `UPDATE orders
+                 SET courier_provider = 'steadfast',
+                     courier_consignment_id = $2,
+                     courier_tracking_code = $3,
+                     courier_status = $4
+                 WHERE id = $1`,
+                [savedOrderId, parcel.consignment_id, parcel.tracking_code, parcel.status]
+              );
+              if (parcel.tracking_code) {
+                trackingNote = `\n🔎 ট্র্যাকিং কোড: ${parcel.tracking_code}`;
+              }
+            }
+          }
+
+          const summaryMsg = buildOrderSummaryMessage(norm, savedOrderId) + trackingNote;
           finalReply = cleanReply ? `${cleanReply}\n\n${summaryMsg}` : summaryMsg;
         }
 
@@ -690,7 +726,12 @@ app.put('/api/pages/:pageId/settings', requireAuth, async (req, res) => {
     ai_enabled,
     auto_pause_on_human,
     auto_pause_minutes,
-    reply_delay_seconds
+    reply_delay_seconds,
+    courier_provider,
+    courier_api_key,
+    courier_secret_key,
+    courier_auto_book,
+    bdcourier_api_key
   } = req.body;
   try {
     const authCheck = await getAuthorizedPage(req.params.pageId, req.user);
@@ -704,7 +745,12 @@ app.put('/api/pages/:pageId/settings', requireAuth, async (req, res) => {
            ai_enabled = COALESCE($5, ai_enabled),
            auto_pause_on_human = COALESCE($6, auto_pause_on_human),
            auto_pause_minutes = COALESCE($7, auto_pause_minutes),
-           reply_delay_seconds = COALESCE($8, reply_delay_seconds)
+           reply_delay_seconds = COALESCE($8, reply_delay_seconds),
+           courier_provider = COALESCE($9, courier_provider),
+           courier_api_key = COALESCE($10, courier_api_key),
+           courier_secret_key = COALESCE($11, courier_secret_key),
+           courier_auto_book = COALESCE($12, courier_auto_book),
+           bdcourier_api_key = COALESCE($13, bdcourier_api_key)
        WHERE page_id = $1
        RETURNING *`,
       [
@@ -715,7 +761,12 @@ app.put('/api/pages/:pageId/settings', requireAuth, async (req, res) => {
         ai_enabled,
         auto_pause_on_human,
         auto_pause_minutes,
-        reply_delay_seconds
+        reply_delay_seconds,
+        courier_provider,
+        courier_api_key,
+        courier_secret_key,
+        courier_auto_book,
+        bdcourier_api_key
       ]
     );
     res.json(r.rows[0] || null);
@@ -940,6 +991,68 @@ app.post('/api/orders/:id/cancel', requireAuth, async (req, res) => {
       [req.params.id]
     );
     res.json(r.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/orders/:id/fraud-check', requireAuth, async (req, res) => {
+  try {
+    const oRes = await pool.query('SELECT * FROM orders WHERE id = $1 LIMIT 1', [req.params.id]);
+    const order = oRes.rows[0];
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+
+    const authCheck = await getAuthorizedPage(order.page_id, req.user);
+    if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
+
+    const apiKey = authCheck.page.bdcourier_api_key;
+    if (!apiKey) return res.status(400).json({ error: 'BDcourier API key not configured for this page' });
+
+    const fraudData = await checkFraudWithBDCourier(order.phone, apiKey);
+    if (!fraudData) return res.status(502).json({ error: 'BDcourier check failed' });
+
+    const riskScore =
+      typeof fraudData.risk_score === 'number'
+        ? fraudData.risk_score
+        : typeof fraudData.courierData?.summary?.success_ratio === 'number'
+          ? Number((100 - fraudData.courierData.summary.success_ratio).toFixed(2))
+          : null;
+
+    const u = await pool.query(
+      'UPDATE orders SET fraud_risk_score = $2, fraud_summary = $3::jsonb WHERE id = $1 RETURNING *',
+      [order.id, riskScore, JSON.stringify(fraudData)]
+    );
+    res.json({ ok: true, order: u.rows[0], fraud: fraudData });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/orders/:id/book-courier', requireAuth, async (req, res) => {
+  try {
+    const oRes = await pool.query('SELECT * FROM orders WHERE id = $1 LIMIT 1', [req.params.id]);
+    const order = oRes.rows[0];
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    if (order.is_cancelled) return res.status(400).json({ error: 'Cancelled order cannot be booked' });
+
+    const authCheck = await getAuthorizedPage(order.page_id, req.user);
+    if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
+
+    const parcel = await createSteadfastParcel(authCheck.page, order.id, order);
+    if (!parcel.ok) return res.status(400).json({ error: parcel.error });
+
+    const u = await pool.query(
+      `UPDATE orders
+       SET courier_provider = 'steadfast',
+           courier_consignment_id = $2,
+           courier_tracking_code = $3,
+           courier_status = $4,
+           status = 'Booked'
+       WHERE id = $1
+       RETURNING *`,
+      [order.id, parcel.consignment_id, parcel.tracking_code, parcel.status]
+    );
+    res.json({ ok: true, order: u.rows[0], parcel });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1317,6 +1430,66 @@ async function callOpenRouterVision(systemPrompt, imageUrl, promptText) {
     }
   );
   return response.data.choices[0].message.content;
+}
+
+async function checkFraudWithBDCourier(phone, apiKey) {
+  if (!phone || !apiKey) return null;
+  try {
+    const res = await axios.post(
+      'https://bdcourier.com/api/courier-check',
+      { phone },
+      {
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json'
+        },
+        timeout: 10000
+      }
+    );
+    return res.data || null;
+  } catch (err) {
+    console.error('BDcourier check error:', err.response?.data || err.message);
+    return null;
+  }
+}
+
+async function createSteadfastParcel(page, orderId, order) {
+  if (!page.courier_api_key || !page.courier_secret_key) {
+    return { ok: false, error: 'Steadfast credentials missing' };
+  }
+  try {
+    const res = await axios.post(
+      'https://portal.packzy.com/api/v1/create_order',
+      {
+        invoice: `AB-${orderId}`,
+        recipient_name: order.customer_name,
+        recipient_phone: order.phone,
+        recipient_address: order.address,
+        cod_amount: Number(order.total || order.amount || 0),
+        note: order.note || 'AutoBiz COD Order'
+      },
+      {
+        headers: {
+          'Api-Key': page.courier_api_key,
+          'Secret-Key': page.courier_secret_key,
+          'Content-Type': 'application/json'
+        },
+        timeout: 15000
+      }
+    );
+
+    const consignment = res.data?.consignment || {};
+    return {
+      ok: true,
+      consignment_id: consignment.consignment_id ? String(consignment.consignment_id) : null,
+      tracking_code: consignment.tracking_code || null,
+      status: consignment.status || 'in_review',
+      raw: res.data
+    };
+  } catch (err) {
+    console.error('Steadfast booking error:', err.response?.data || err.message);
+    return { ok: false, error: err.response?.data?.message || err.message };
+  }
 }
 
 async function sendFacebookMessage(pageAccessToken, recipientId, text) {
