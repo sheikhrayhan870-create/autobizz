@@ -422,7 +422,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
 // --- Helper: Fetch Facebook User Profile (Name & Avatar) ---
 async function fetchFacebookUserProfile(senderId, pageAccessToken) {
   try {
-    const r = await axios.get('https://graph.facebook.com/v20.0/' + senderId, {
+    const r = await axios.get('[https://graph.facebook.com/v20.0/](https://graph.facebook.com/v20.0/)' + senderId, {
       params: {
         fields: 'first_name,last_name,profile_pic',
         access_token: pageAccessToken
@@ -588,8 +588,8 @@ app.post('/webhooks/meta', async (req, res) => {
           const noteText = `Delivery: ${norm.delivery_zone} (৳${norm.delivery_charge}) | Subtotal: ৳${norm.subtotal}`;
 
           const orderInsert = await pool.query(
-            `INSERT INTO orders (page_id, sender_id, customer_name, phone, address, product_name, quantity, amount, note)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+            `INSERT INTO orders (page_id, sender_id, customer_name, phone, address, product_name, quantity, amount, note, status, is_cancelled)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'Pending Confirm',false)
              RETURNING id`,
             [
               pageId,
@@ -606,42 +606,8 @@ app.post('/webhooks/meta', async (req, res) => {
 
           savedOrderId = orderInsert.rows[0]?.id;
 
-          if (savedOrderId && page.bdcourier_api_key) {
-            const fraudData = await checkFraudWithBDCourier(norm.phone, page.bdcourier_api_key);
-            if (fraudData) {
-              const riskScore =
-                typeof fraudData.risk_score === 'number'
-                  ? fraudData.risk_score
-                  : typeof fraudData.courierData?.summary?.success_ratio === 'number'
-                    ? Number((100 - fraudData.courierData.summary.success_ratio).toFixed(2))
-                    : null;
-              await pool.query(
-                'UPDATE orders SET fraud_risk_score = $2, fraud_summary = $3::jsonb WHERE id = $1',
-                [savedOrderId, riskScore, JSON.stringify(fraudData)]
-              );
-            }
-          }
-
-          let trackingNote = '';
-          if (savedOrderId && page.courier_auto_book === true && page.courier_api_key && page.courier_secret_key) {
-            const parcel = await createSteadfastParcel(page, savedOrderId, { ...norm, note: noteText });
-            if (parcel.ok) {
-              await pool.query(
-                `UPDATE orders
-                 SET courier_provider = 'steadfast',
-                     courier_consignment_id = $2,
-                     courier_tracking_code = $3,
-                     courier_status = $4
-                 WHERE id = $1`,
-                [savedOrderId, parcel.consignment_id, parcel.tracking_code, parcel.status]
-              );
-              if (parcel.tracking_code) {
-                trackingNote = `\n🔎 ট্র্যাকিং কোড: ${parcel.tracking_code}`;
-              }
-            }
-          }
-
-          const summaryMsg = buildOrderSummaryMessage(norm, savedOrderId) + trackingNote;
+          // Auto-book is intentionally OFF by default; booking runs after merchant confirms in Dashboard.
+          const summaryMsg = buildOrderSummaryMessage(norm, savedOrderId);
           finalReply = cleanReply ? `${cleanReply}\n\n${summaryMsg}` : summaryMsg;
         }
 
@@ -962,8 +928,8 @@ app.post('/api/orders', requireAuth, async (req, res) => {
   const { page_id, sender_id, customer_name, phone, address, product_name, quantity, amount, note } = req.body;
   try {
     const r = await pool.query(
-      `INSERT INTO orders (page_id, sender_id, customer_name, phone, address, product_name, quantity, amount, note)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+      `INSERT INTO orders (page_id, sender_id, customer_name, phone, address, product_name, quantity, amount, note, status, is_cancelled)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'Pending Confirm',false) RETURNING *`,
       [page_id, sender_id || null, customer_name, phone, address, product_name, quantity || 1, amount || 0, note || '']
     );
     res.json(r.rows[0]);
@@ -986,6 +952,13 @@ app.patch('/api/orders/:id/status', requireAuth, async (req, res) => {
 
 app.post('/api/orders/:id/cancel', requireAuth, async (req, res) => {
   try {
+    const oRes = await pool.query('SELECT * FROM orders WHERE id = $1 LIMIT 1', [req.params.id]);
+    const order = oRes.rows[0];
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+
+    const authCheck = await getAuthorizedPage(order.page_id, req.user);
+    if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
+
     const r = await pool.query(
       `UPDATE orders SET is_cancelled = true, status = 'Cancelled' WHERE id = $1 RETURNING *`,
       [req.params.id]
@@ -1053,6 +1026,66 @@ app.post('/api/orders/:id/book-courier', requireAuth, async (req, res) => {
       [order.id, parcel.consignment_id, parcel.tracking_code, parcel.status]
     );
     res.json({ ok: true, order: u.rows[0], parcel });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/orders/:id/confirm-and-book', requireAuth, async (req, res) => {
+  try {
+    const oRes = await pool.query('SELECT * FROM orders WHERE id = $1 LIMIT 1', [req.params.id]);
+    const order = oRes.rows[0];
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    if (order.is_cancelled) return res.status(400).json({ error: 'Cancelled order cannot be confirmed' });
+
+    const authCheck = await getAuthorizedPage(order.page_id, req.user);
+    if (authCheck.error) return res.status(authCheck.status).json({ error: authCheck.error });
+
+    await pool.query(`UPDATE orders SET status = 'Confirmed' WHERE id = $1`, [order.id]);
+
+    const page = authCheck.page;
+    if (!page.courier_api_key || !page.courier_secret_key) {
+      const updated = await pool.query('SELECT * FROM orders WHERE id = $1', [order.id]);
+      return res.json({
+        ok: true,
+        booked: false,
+        message: 'Order confirmed. Steadfast is not connected yet.',
+        order: updated.rows[0]
+      });
+    }
+
+    const parcel = await createSteadfastParcel(page, order.id, order);
+    if (!parcel.ok) {
+      const failed = await pool.query(
+        `UPDATE orders SET courier_status = 'Booking Failed' WHERE id = $1 RETURNING *`,
+        [order.id]
+      );
+      return res.status(400).json({
+        ok: false,
+        booked: false,
+        error: parcel.error || 'Steadfast booking failed',
+        order: failed.rows[0]
+      });
+    }
+
+    const booked = await pool.query(
+      `UPDATE orders
+       SET courier_provider = 'steadfast',
+           courier_consignment_id = $2,
+           courier_tracking_code = $3,
+           courier_status = $4,
+           status = 'Booked'
+       WHERE id = $1
+       RETURNING *`,
+      [order.id, parcel.consignment_id, parcel.tracking_code, parcel.status]
+    );
+
+    return res.json({
+      ok: true,
+      booked: true,
+      order: booked.rows[0],
+      parcel
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1163,12 +1196,12 @@ app.get('/auth/facebook', async (req, res) => {
 
   const configId = process.env.META_CONFIG_ID;
   const authUrl = configId
-    ? 'https://www.facebook.com/v20.0/dialog/oauth' +
+    ? '[https://www.facebook.com/v20.0/dialog/oauth](https://www.facebook.com/v20.0/dialog/oauth)' +
       `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
       `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
       `&state=${encodeURIComponent(state)}` +
       `&config_id=${encodeURIComponent(configId)}`
-    : 'https://www.facebook.com/v20.0/dialog/oauth' +
+    : '[https://www.facebook.com/v20.0/dialog/oauth](https://www.facebook.com/v20.0/dialog/oauth)' +
       `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
       `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
       `&state=${encodeURIComponent(state)}` +
@@ -1185,7 +1218,7 @@ app.get('/auth/facebook/callback', async (req, res) => {
   if (!session) return res.redirect('/dashboard?fb_error=invalid_state');
 
   try {
-    const tokenRes = await axios.get('https://graph.facebook.com/v20.0/oauth/access_token', {
+    const tokenRes = await axios.get('[https://graph.facebook.com/v20.0/oauth/access_token](https://graph.facebook.com/v20.0/oauth/access_token)', {
       params: {
         client_id: process.env.META_APP_ID,
         client_secret: process.env.META_APP_SECRET,
@@ -1195,7 +1228,7 @@ app.get('/auth/facebook/callback', async (req, res) => {
     });
 
     const userAccessToken = tokenRes.data.access_token;
-    const pagesRes = await axios.get('https://graph.facebook.com/v20.0/me/accounts', {
+    const pagesRes = await axios.get('[https://graph.facebook.com/v20.0/me/accounts](https://graph.facebook.com/v20.0/me/accounts)', {
       params: {
         access_token: userAccessToken,
         fields: 'id,name,access_token,picture.type(large){url}',
@@ -1208,10 +1241,10 @@ app.get('/auth/facebook/callback', async (req, res) => {
 
     if (fbPages.length === 0) {
       try {
-        const meRes = await axios.get('https://graph.facebook.com/v20.0/me', {
+        const meRes = await axios.get('[https://graph.facebook.com/v20.0/me](https://graph.facebook.com/v20.0/me)', {
           params: { access_token: userAccessToken, fields: 'id,name' }
         });
-        const bizRes = await axios.get('https://graph.facebook.com/v20.0/me/businesses', {
+        const bizRes = await axios.get('[https://graph.facebook.com/v20.0/me/businesses](https://graph.facebook.com/v20.0/me/businesses)', {
           params: { access_token: userAccessToken, fields: 'id,name' }
         });
         console.log('FB token user:', meRes.data, 'businesses:', bizRes.data?.data || []);
@@ -1255,7 +1288,7 @@ app.post('/api/facebook/connect-pages', async (req, res) => {
   try {
     for (const p of selected) {
       await axios.post(
-        'https://graph.facebook.com/v20.0/' + p.id + '/subscribed_apps',
+        '[https://graph.facebook.com/v20.0/](https://graph.facebook.com/v20.0/)' + p.id + '/subscribed_apps',
         null,
         { params: { subscribed_fields: 'messages,messaging_postbacks', access_token: p.access_token } }
       );
@@ -1346,7 +1379,7 @@ async function callOpenRouterWithTools(systemPrompt, userText, history = []) {
   ];
 
   const response = await axios.post(
-    'https://openrouter.ai/api/v1/chat/completions',
+    '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
     {
       model: process.env.OPENROUTER_TEXT_MODEL || 'openai/gpt-4o-mini',
       messages,
@@ -1388,7 +1421,7 @@ async function callOpenRouterWithTools(systemPrompt, userText, history = []) {
 
 async function callOpenRouterText(systemPrompt, userText) {
   const response = await axios.post(
-    'https://openrouter.ai/api/v1/chat/completions',
+    '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
     {
       model: process.env.OPENROUTER_TEXT_MODEL || 'openai/gpt-4o-mini',
       messages: [
@@ -1408,7 +1441,7 @@ async function callOpenRouterText(systemPrompt, userText) {
 
 async function callOpenRouterVision(systemPrompt, imageUrl, promptText) {
   const response = await axios.post(
-    'https://openrouter.ai/api/v1/chat/completions',
+    '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
     {
       model: process.env.OPENROUTER_VISION_MODEL || 'openai/gpt-4o-mini',
       messages: [
@@ -1436,7 +1469,7 @@ async function checkFraudWithBDCourier(phone, apiKey) {
   if (!phone || !apiKey) return null;
   try {
     const res = await axios.post(
-      'https://bdcourier.com/api/courier-check',
+      '[https://bdcourier.com/api/courier-check](https://bdcourier.com/api/courier-check)',
       { phone },
       {
         headers: {
@@ -1459,7 +1492,7 @@ async function createSteadfastParcel(page, orderId, order) {
   }
   try {
     const res = await axios.post(
-      'https://portal.packzy.com/api/v1/create_order',
+      '[https://portal.packzy.com/api/v1/create_order](https://portal.packzy.com/api/v1/create_order)',
       {
         invoice: `AB-${orderId}`,
         recipient_name: order.customer_name,
@@ -1494,7 +1527,7 @@ async function createSteadfastParcel(page, orderId, order) {
 
 async function sendFacebookMessage(pageAccessToken, recipientId, text) {
   await axios.post(
-    'https://graph.facebook.com/v20.0/me/messages?access_token=' + encodeURIComponent(pageAccessToken),
+    '[https://graph.facebook.com/v20.0/me/messages?access_token=](https://graph.facebook.com/v20.0/me/messages?access_token=)' + encodeURIComponent(pageAccessToken),
     {
       recipient: { id: recipientId },
       message: { text }
