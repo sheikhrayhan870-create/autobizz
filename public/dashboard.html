@@ -5,6 +5,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AutoBiz — Inbox & Ops</title>
   <link rel="stylesheet" href="/styles.css" />
+  <style>
+    .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin: 12px 0; }
+    .field-group { display: flex; flex-direction: column; gap: 6px; }
+    .field-group label { font-size: 13px; font-weight: 600; color: #334155; }
+    .field-group input, .field-group select { padding: 9px 10px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; }
+    .orders-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    .orders-table th, .orders-table td { padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: left; vertical-align: top; }
+    .btn-sm { padding: 5px 10px; border-radius: 6px; border: 1px solid #cbd5e1; background: #fff; cursor: pointer; font-size: 12px; }
+    .btn-sm:disabled { opacity: 0.55; cursor: not-allowed; }
+    .courier-meta { font-size: 12px; color: #475569; margin-bottom: 6px; }
+    .action-row { display: flex; gap: 6px; flex-wrap: wrap; }
+    .status-msg { margin-top: 10px; font-size: 13px; color: #0f766e; }
+  </style>
 </head>
 <body>
   <div class="app-shell">
