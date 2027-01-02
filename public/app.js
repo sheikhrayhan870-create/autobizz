@@ -3,6 +3,7 @@ let activePageId = null;
 let threads = [];
 let activeSenderId = null;
 let currentOwnerId = '';
+let currentProducts = [];
 
 function setAvatar(imgEl, fallbackEl, url, label) {
   const initial = (label || 'F').trim().charAt(0).toUpperCase() || 'F';
@@ -399,14 +400,141 @@ async function loadOverview() {
   `;
 }
 
+function stockBadge(qty) {
+  const n = Number(qty ?? 0);
+  if (n <= 0) return `<span class="pill pill-out">Out of Stock (0)</span>`;
+  if (n <= 5) return `<span class="pill pill-low">Low Stock (${n})</span>`;
+  return `<span class="pill pill-ok">In Stock (${n})</span>`;
+}
+
+async function handleAdjustStock(productId, delta) {
+  const p = currentProducts.find((x) => Number(x.id) === Number(productId));
+  if (!p) return;
+  const nextStock = Math.max(0, Number(p.stock_qty ?? 0) + Number(delta));
+  const res = await fetch(`/api/products/${encodeURIComponent(productId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ stock_qty: nextStock })
+  });
+  if (res.ok) await loadProducts();
+}
+
+async function handleSetStock(productId) {
+  const p = currentProducts.find((x) => Number(x.id) === Number(productId));
+  if (!p) return;
+  const input = prompt(`"${p.name}" এর নতুন Stock Qty দিন:`, String(p.stock_qty ?? 0));
+  if (input === null) return;
+  const stockQty = Math.max(0, Number(input));
+  const res = await fetch(`/api/products/${encodeURIComponent(productId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ stock_qty: stockQty })
+  });
+  if (res.ok) await loadProducts();
+}
+
+async function handleDeleteProduct(productId) {
+  if (!confirm('এই প্রোডাক্টটি ডিলিট করতে চান?')) return;
+  const res = await fetch(`/api/products/${encodeURIComponent(productId)}`, { method: 'DELETE' });
+  if (res.ok) await loadProducts();
+}
+
 async function loadProducts() {
-  const q = activePageId ? `?page_id=${encodeURIComponent(activePageId)}` : '';
+  const wrap = document.getElementById('productsWrap');
+  if (!activePageId) {
+    wrap.innerHTML = '<p>Connect/select a page first.</p>';
+    return;
+  }
+
+  const q = `?page_id=${encodeURIComponent(activePageId)}`;
   const res = await fetch(`/api/products${q}`);
   const rows = await res.json();
-  document.getElementById('productsWrap').innerHTML =
-    (Array.isArray(rows) ? rows : [])
-      .map((p) => `<div style="padding:8px 0;border-bottom:1px solid #e2e8f0"><strong>${p.name}</strong> — ৳${p.price}</div>`)
-      .join('') || '<p>No products yet.</p>';
+  currentProducts = Array.isArray(rows) ? rows : [];
+
+  const listHtml = currentProducts.length
+    ? currentProducts
+        .map((p) => `
+          <div class="product-card">
+            <div class="product-left">
+              <img class="product-thumb" src="${p.image_url || ''}" alt="${p.name || ''}" onerror="this.style.display='none'" />
+              <div>
+                <div>
+                  <strong>${p.name || ''}</strong>
+                  ${p.sku ? `<span class="pill pill-sku">SKU: ${p.sku}</span>` : ''}
+                  ${stockBadge(p.stock_qty)}
+                </div>
+                <div style="font-size:13px;color:#475569;margin-top:3px">
+                  ৳${Number(p.price || 0)} ${p.description ? `· ${p.description}` : ''}
+                </div>
+              </div>
+            </div>
+            <div class="action-row">
+              <button type="button" class="btn-sm" onclick="handleAdjustStock(${p.id}, -1)">-1</button>
+              <button type="button" class="btn-sm" onclick="handleAdjustStock(${p.id}, 1)">+1</button>
+              <button type="button" class="btn-sm" onclick="handleSetStock(${p.id})">Edit Stock</button>
+              <button type="button" class="btn-sm" style="color:#dc2626;border-color:#fecaca" onclick="handleDeleteProduct(${p.id})">Delete</button>
+            </div>
+          </div>
+        `)
+        .join('')
+    : '<p>No products yet.</p>';
+
+  wrap.innerHTML = `
+    <form id="addProductForm" class="product-form-grid">
+      <div class="field-group" style="margin:0">
+        <label for="prodName">Product Name *</label>
+        <input id="prodName" type="text" required placeholder="e.g. Premium Hoodie" />
+      </div>
+      <div class="field-group" style="margin:0">
+        <label for="prodSku">SKU</label>
+        <input id="prodSku" type="text" placeholder="e.g. HD-BLK-L" />
+      </div>
+      <div class="field-group" style="margin:0">
+        <label for="prodPrice">Price (৳) *</label>
+        <input id="prodPrice" type="number" min="0" required placeholder="1250" />
+      </div>
+      <div class="field-group" style="margin:0">
+        <label for="prodStock">Stock Qty *</label>
+        <input id="prodStock" type="number" min="0" value="10" required />
+      </div>
+      <div class="field-group" style="margin:0">
+        <label for="prodImage">Image URL</label>
+        <input id="prodImage" type="url" placeholder="https://..." />
+      </div>
+      <div class="field-group" style="margin:0">
+        <label for="prodDesc">Description</label>
+        <input id="prodDesc" type="text" placeholder="Fabric, size, offer..." />
+      </div>
+      <div style="grid-column:1/-1;display:flex;justify-content:flex-end">
+        <button type="submit" class="btn-send">+ Add Product</button>
+      </div>
+    </form>
+    <div id="productsList">${listHtml}</div>
+  `;
+
+  document.getElementById('addProductForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const payload = {
+      page_id: activePageId,
+      name: document.getElementById('prodName').value.trim(),
+      sku: document.getElementById('prodSku').value.trim() || null,
+      price: Number(document.getElementById('prodPrice').value || 0),
+      stock_qty: Math.max(0, Number(document.getElementById('prodStock').value || 0)),
+      image_url: document.getElementById('prodImage').value.trim() || null,
+      description: document.getElementById('prodDesc').value.trim()
+    };
+    const r = await fetch('/api/products', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await r.json();
+    if (!r.ok) {
+      alert(data.error || 'Failed to add product');
+      return;
+    }
+    await loadProducts();
+  };
 }
 
 function renderSettings() {
@@ -418,11 +546,24 @@ function renderSettings() {
   }
 
   const isConnected = Boolean(page.courier_api_key && page.courier_secret_key);
+  const insideCharge = page.inside_dhaka_charge ?? 60;
+  const outsideCharge = page.outside_dhaka_charge ?? 120;
 
   wrap.innerHTML = `
     <div class="field-group">
       <label for="promptInput">System Prompt</label>
       <textarea id="promptInput" rows="6" style="width:100%;margin:6px 0 12px;padding:10px;border:1px solid #cbd5e1;border-radius:8px">${page.system_prompt || ''}</textarea>
+    </div>
+
+    <div class="settings-grid">
+      <div class="field-group">
+        <label for="insideDhakaCharge">Inside Dhaka Delivery Charge (৳)</label>
+        <input id="insideDhakaCharge" type="number" min="0" value="${insideCharge}" />
+      </div>
+      <div class="field-group">
+        <label for="outsideDhakaCharge">Outside Dhaka Delivery Charge (৳)</label>
+        <input id="outsideDhakaCharge" type="number" min="0" value="${outsideCharge}" />
+      </div>
     </div>
 
     <div style="border:1px solid #fecaca;border-radius:10px;padding:14px;margin:12px 0;background:#fef2f2">
@@ -562,6 +703,8 @@ function renderSettings() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         system_prompt: document.getElementById('promptInput').value,
+        inside_dhaka_charge: Math.max(0, Number(document.getElementById('insideDhakaCharge').value ?? 60)),
+        outside_dhaka_charge: Math.max(0, Number(document.getElementById('outsideDhakaCharge').value ?? 120)),
         courier_auto_book: Boolean(document.getElementById('courierAutoBook').checked)
       })
     });
@@ -697,7 +840,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     input.value = '';
     await selectThread(activeSenderId);
   });
-
 
   const newOrderModal = document.getElementById('newOrderModal');
   const openNewOrderBtn = document.getElementById('openNewOrderBtn');
