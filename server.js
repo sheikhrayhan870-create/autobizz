@@ -422,7 +422,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
 // --- Helper: Fetch Facebook User Profile (Name & Avatar) ---
 async function fetchFacebookUserProfile(senderId, pageAccessToken) {
   try {
-    const r = await axios.get('[https://graph.facebook.com/v20.0/](https://graph.facebook.com/v20.0/)' + senderId, {
+    const r = await axios.get('https://graph.facebook.com/v20.0/' + senderId, {
       params: {
         fields: 'first_name,last_name,profile_pic',
         access_token: pageAccessToken
@@ -1204,12 +1204,12 @@ app.get('/auth/facebook', async (req, res) => {
 
   const configId = process.env.META_CONFIG_ID;
   const authUrl = configId
-    ? '[https://www.facebook.com/v20.0/dialog/oauth](https://www.facebook.com/v20.0/dialog/oauth)' +
+    ? 'https://www.facebook.com/v20.0/dialog/oauth' +
       `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
       `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
       `&state=${encodeURIComponent(state)}` +
       `&config_id=${encodeURIComponent(configId)}`
-    : '[https://www.facebook.com/v20.0/dialog/oauth](https://www.facebook.com/v20.0/dialog/oauth)' +
+    : 'https://www.facebook.com/v20.0/dialog/oauth' +
       `?client_id=${encodeURIComponent(process.env.META_APP_ID)}` +
       `&redirect_uri=${encodeURIComponent(process.env.META_REDIRECT_URI)}` +
       `&state=${encodeURIComponent(state)}` +
@@ -1226,7 +1226,7 @@ app.get('/auth/facebook/callback', async (req, res) => {
   if (!session) return res.redirect('/dashboard?fb_error=invalid_state');
 
   try {
-    const tokenRes = await axios.get('[https://graph.facebook.com/v20.0/oauth/access_token](https://graph.facebook.com/v20.0/oauth/access_token)', {
+    const tokenRes = await axios.get('https://graph.facebook.com/v20.0/oauth/access_token', {
       params: {
         client_id: process.env.META_APP_ID,
         client_secret: process.env.META_APP_SECRET,
@@ -1236,7 +1236,7 @@ app.get('/auth/facebook/callback', async (req, res) => {
     });
 
     const userAccessToken = tokenRes.data.access_token;
-    const pagesRes = await axios.get('[https://graph.facebook.com/v20.0/me/accounts](https://graph.facebook.com/v20.0/me/accounts)', {
+    const pagesRes = await axios.get('https://graph.facebook.com/v20.0/me/accounts', {
       params: {
         access_token: userAccessToken,
         fields: 'id,name,access_token,picture.type(large){url}',
@@ -1249,10 +1249,10 @@ app.get('/auth/facebook/callback', async (req, res) => {
 
     if (fbPages.length === 0) {
       try {
-        const meRes = await axios.get('[https://graph.facebook.com/v20.0/me](https://graph.facebook.com/v20.0/me)', {
+        const meRes = await axios.get('https://graph.facebook.com/v20.0/me', {
           params: { access_token: userAccessToken, fields: 'id,name' }
         });
-        const bizRes = await axios.get('[https://graph.facebook.com/v20.0/me/businesses](https://graph.facebook.com/v20.0/me/businesses)', {
+        const bizRes = await axios.get('https://graph.facebook.com/v20.0/me/businesses', {
           params: { access_token: userAccessToken, fields: 'id,name' }
         });
         console.log('FB token user:', meRes.data, 'businesses:', bizRes.data?.data || []);
@@ -1296,7 +1296,7 @@ app.post('/api/facebook/connect-pages', async (req, res) => {
   try {
     for (const p of selected) {
       await axios.post(
-        '[https://graph.facebook.com/v20.0/](https://graph.facebook.com/v20.0/)' + p.id + '/subscribed_apps',
+        'https://graph.facebook.com/v20.0/' + p.id + '/subscribed_apps',
         null,
         { params: { subscribed_fields: 'messages,messaging_postbacks', access_token: p.access_token } }
       );
@@ -1387,7 +1387,7 @@ async function callOpenRouterWithTools(systemPrompt, userText, history = []) {
   ];
 
   const response = await axios.post(
-    '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
+    'https://openrouter.ai/api/v1/chat/completions',
     {
       model: process.env.OPENROUTER_TEXT_MODEL || 'openai/gpt-4o-mini',
       messages,
@@ -1429,7 +1429,7 @@ async function callOpenRouterWithTools(systemPrompt, userText, history = []) {
 
 async function callOpenRouterText(systemPrompt, userText) {
   const response = await axios.post(
-    '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
+    'https://openrouter.ai/api/v1/chat/completions',
     {
       model: process.env.OPENROUTER_TEXT_MODEL || 'openai/gpt-4o-mini',
       messages: [
@@ -1449,7 +1449,7 @@ async function callOpenRouterText(systemPrompt, userText) {
 
 async function callOpenRouterVision(systemPrompt, imageUrl, promptText) {
   const response = await axios.post(
-    '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
+    'https://openrouter.ai/api/v1/chat/completions',
     {
       model: process.env.OPENROUTER_VISION_MODEL || 'openai/gpt-4o-mini',
       messages: [
@@ -1477,7 +1477,7 @@ async function checkFraudWithBDCourier(phone, apiKey) {
   if (!phone || !apiKey) return null;
   try {
     const res = await axios.post(
-      '[https://bdcourier.com/api/courier-check](https://bdcourier.com/api/courier-check)',
+      'https://bdcourier.com/api/courier-check',
       { phone },
       {
         headers: {
@@ -1500,7 +1500,7 @@ async function createSteadfastParcel(page, orderId, order) {
   }
   try {
     const res = await axios.post(
-      '[https://portal.packzy.com/api/v1/create_order](https://portal.packzy.com/api/v1/create_order)',
+      'https://portal.packzy.com/api/v1/create_order',
       {
         invoice: `AB-${orderId}`,
         recipient_name: order.customer_name,
@@ -1534,10 +1534,14 @@ async function createSteadfastParcel(page, orderId, order) {
 }
 
 async function sendFacebookMessage(pageAccessToken, recipientId, text) {
+  const token = String(pageAccessToken || '').trim();
+  const recipient = String(recipientId || '').trim();
+  if (!token) throw new Error('Facebook page access token is missing');
+  if (!recipient) throw new Error('Facebook recipient ID is missing');
   await axios.post(
-    '[https://graph.facebook.com/v20.0/me/messages?access_token=](https://graph.facebook.com/v20.0/me/messages?access_token=)' + encodeURIComponent(pageAccessToken),
+    'https://graph.facebook.com/v20.0/me/messages?access_token=' + encodeURIComponent(token),
     {
-      recipient: { id: recipientId },
+      recipient: { id: recipient },
       message: { text }
     }
   );
