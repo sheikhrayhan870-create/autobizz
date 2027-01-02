@@ -417,6 +417,20 @@ function renderSettings() {
       <textarea id="promptInput" rows="6" style="width:100%;margin:6px 0 12px;padding:10px;border:1px solid #cbd5e1;border-radius:8px">${page.system_prompt || ''}</textarea>
     </div>
 
+    <div style="border:1px solid #fecaca;border-radius:10px;padding:14px;margin:12px 0;background:#fef2f2">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+        <div>
+          <strong style="font-size:15px;color:#991b1b">Facebook Page Connection</strong>
+          <div style="font-size:13px;color:#7f1d1d;margin-top:2px">
+            ${page.page_name || page.page_id} (${page.is_active ? 'Active' : 'Disconnected'})
+          </div>
+        </div>
+        <button id="disconnectPageBtn" class="btn-sm" type="button" style="border-color:#dc2626;color:#dc2626">
+          Disconnect Page
+        </button>
+      </div>
+    </div>
+
     <div style="border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin:12px 0;background:#f8fafc">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
         <div>
@@ -498,6 +512,24 @@ function renderSettings() {
     await loadPages();
     renderSettings();
   };
+
+  const disconnectPageBtn = document.getElementById('disconnectPageBtn');
+  if (disconnectPageBtn) {
+    disconnectPageBtn.onclick = async () => {
+      if (!confirm(`"${page.page_name || page.page_id}" পেজটি ডিসকানেক্ট করতে চান?`)) return;
+      const res = await fetch(`/api/pages/${encodeURIComponent(activePageId)}`, {
+        method: 'DELETE'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(data.error || 'Page disconnect failed');
+        return;
+      }
+      activePageId = null;
+      await loadPages();
+      renderSettings();
+    };
+  }
 
   const disconnectBtn = document.getElementById('disconnectSteadfastBtn');
   if (disconnectBtn) {
