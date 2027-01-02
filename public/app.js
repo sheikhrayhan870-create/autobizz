@@ -381,62 +381,127 @@ function renderSettings() {
     wrap.innerHTML = '<p>Connect a page first.</p>';
     return;
   }
+
+  const isConnected = Boolean(page.courier_api_key && page.courier_secret_key);
+
   wrap.innerHTML = `
     <div class="field-group">
       <label for="promptInput">System Prompt</label>
       <textarea id="promptInput" rows="6" style="width:100%;margin:6px 0 12px;padding:10px;border:1px solid #cbd5e1;border-radius:8px">${page.system_prompt || ''}</textarea>
     </div>
 
-    <div class="settings-grid">
-      <div class="field-group">
-        <label for="courierProvider">Courier Provider</label>
-        <select id="courierProvider">
-          <option value="steadfast" ${(page.courier_provider || 'steadfast') === 'steadfast' ? 'selected' : ''}>Steadfast</option>
-        </select>
+    <div style="border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin:12px 0;background:#f8fafc">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+        <div>
+          <strong style="font-size:15px">Steadfast Courier</strong>
+          <div style="font-size:13px;color:#475569;margin-top:2px">
+            Status: <strong>${isConnected ? 'Connected' : 'Not Connected'}</strong>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button id="openSteadfastModalBtn" class="btn-outline" type="button">
+            ${isConnected ? 'Update Connection' : 'Connect Steadfast'}
+          </button>
+          ${isConnected ? '<button id="disconnectSteadfastBtn" class="btn-sm" type="button">Disconnect</button>' : ''}
+        </div>
       </div>
-      <div class="field-group">
-        <label for="courierApiKey">Steadfast API Key</label>
-        <input id="courierApiKey" type="password" value="${page.courier_api_key || ''}" placeholder="Steadfast API Key" autocomplete="off" />
-      </div>
-      <div class="field-group">
-        <label for="courierSecretKey">Steadfast Secret Key</label>
-        <input id="courierSecretKey" type="password" value="${page.courier_secret_key || ''}" placeholder="Steadfast Secret Key" autocomplete="off" />
-      </div>
-    </div>
 
-    <label style="display:flex;align-items:center;gap:8px;margin:12px 0 16px;font-size:14px">
-      <input id="courierAutoBook" type="checkbox" ${page.courier_auto_book ? 'checked' : ''} />
-      <span>Auto-book confirmed COD orders on Steadfast</span>
-    </label>
+      <label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:14px">
+        <input id="courierAutoBook" type="checkbox" ${page.courier_auto_book ? 'checked' : ''} />
+        <span>Auto-book confirmed COD orders on Steadfast</span>
+      </label>
+    </div>
 
     <button id="savePromptBtn" class="btn-send" type="button">Save Settings</button>
     <div id="settingsStatus" class="status-msg"></div>
+
+    <div id="steadfastModal" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:9999;align-items:center;justify-content:center;padding:16px">
+      <div style="background:#fff;color:#0f172a;width:100%;max-width:420px;border-radius:12px;padding:20px">
+        <h3 style="margin:0 0 8px">Connect Steadfast</h3>
+        <p style="margin:0 0 12px;font-size:13px;color:#475569">Enter your Steadfast merchant credentials to enable parcel booking.</p>
+        <div class="field-group" style="margin-bottom:10px">
+          <label for="modalApiKey">API Key</label>
+          <input id="modalApiKey" type="password" placeholder="Steadfast API Key" autocomplete="off" />
+        </div>
+        <div class="field-group" style="margin-bottom:14px">
+          <label for="modalSecretKey">Secret Key</label>
+          <input id="modalSecretKey" type="password" placeholder="Steadfast Secret Key" autocomplete="off" />
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end">
+          <button id="cancelSteadfastModalBtn" class="btn-outline" type="button">Cancel</button>
+          <button id="saveSteadfastModalBtn" class="btn-send" type="button">Save & Connect</button>
+        </div>
+      </div>
+    </div>
   `;
 
-  document.getElementById('savePromptBtn').onclick = async () => {
-    const statusEl = document.getElementById('settingsStatus');
-    const payload = {
-      system_prompt: document.getElementById('promptInput').value,
-      courier_provider: document.getElementById('courierProvider').value,
-      courier_api_key: document.getElementById('courierApiKey').value.trim(),
-      courier_secret_key: document.getElementById('courierSecretKey').value.trim(),
-      courier_auto_book: Boolean(document.getElementById('courierAutoBook').checked)
-    };
+  const statusEl = document.getElementById('settingsStatus');
+  const modal = document.getElementById('steadfastModal');
 
+  document.getElementById('openSteadfastModalBtn').onclick = () => {
+    document.getElementById('modalApiKey').value = '';
+    document.getElementById('modalSecretKey').value = '';
+    modal.style.display = 'flex';
+  };
+  document.getElementById('cancelSteadfastModalBtn').onclick = () => {
+    modal.style.display = 'none';
+  };
+
+  document.getElementById('saveSteadfastModalBtn').onclick = async () => {
+    const apiKey = document.getElementById('modalApiKey').value.trim();
+    const secretKey = document.getElementById('modalSecretKey').value.trim();
+    if (!apiKey || !secretKey) {
+      alert('API Key এবং Secret Key দুটিই দিন।');
+      return;
+    }
     const res = await fetch(`/api/pages/${encodeURIComponent(activePageId)}/settings`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
+      body: JSON.stringify({
+        courier_provider: 'steadfast',
+        courier_api_key: apiKey,
+        courier_secret_key: secretKey
+      })
     });
-    const data = await res.json();
     if (!res.ok) {
-      statusEl.style.color = '#b91c1c';
-      statusEl.textContent = data.error || 'Failed to save settings';
+      alert('Connection failed');
       return;
     }
-    statusEl.style.color = '#0f766e';
-    statusEl.textContent = 'Settings saved.';
+    modal.style.display = 'none';
     await loadPages();
+    renderSettings();
+  };
+
+  const disconnectBtn = document.getElementById('disconnectSteadfastBtn');
+  if (disconnectBtn) {
+    disconnectBtn.onclick = async () => {
+      await fetch(`/api/pages/${encodeURIComponent(activePageId)}/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          courier_api_key: '',
+          courier_secret_key: '',
+          courier_auto_book: false
+        })
+      });
+      await loadPages();
+      renderSettings();
+    };
+  }
+
+  document.getElementById('savePromptBtn').onclick = async () => {
+    const res = await fetch(`/api/pages/${encodeURIComponent(activePageId)}/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        system_prompt: document.getElementById('promptInput').value,
+        courier_auto_book: Boolean(document.getElementById('courierAutoBook').checked)
+      })
+    });
+    const data = await res.json();
+    statusEl.style.color = res.ok ? '#0f766e' : '#b91c1c';
+    statusEl.textContent = res.ok ? 'Settings saved.' : (data.error || 'Failed to save settings');
+    if (res.ok) await loadPages();
   };
 }
 
